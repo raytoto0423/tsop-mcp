@@ -12,7 +12,7 @@ import {
   mkdirSync,
   chmodSync,
 } from 'node:fs';
-import { join, resolve, extname, relative, dirname } from 'node:path';
+import { join, resolve, extname, relative, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ts,
@@ -386,6 +386,11 @@ function getGitChangedFiles(absRoot, opts = {}) {
   }
 
   const changedSet = new Set();
+  for (const ref of [baseRef, headRef]) {
+    if (ref !== undefined && ref !== null && (typeof ref !== 'string' || ref.startsWith('-') || /[\r\n\0]/.test(ref))) {
+      return { isGitRepo: true, files: [], error: `Invalid git ref: ${JSON.stringify(ref)}` };
+    }
+  }
   if (baseRef) {
     const r = spawnSync('git', ['diff', '--name-only', `${baseRef}...${headRef}`], {
       cwd: absRoot,

@@ -13,7 +13,7 @@ import {
   mkdtempSync,
   rmSync,
 } from 'node:fs';
-import { join, relative, dirname, resolve, extname, basename } from 'node:path';
+import { join, relative, dirname, resolve, extname, basename, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   ENGINE_VERSION,
@@ -1139,6 +1139,16 @@ export function executeRustTransactionOnDisk(rootDir, opsText, opts = {}) {
     };
   }
 
+  {
+    const escaped = Object.keys(currentFiles).filter((rel) => {
+      const abs = resolve(proj.scanRoot, rel);
+      const r = relative(resolve(proj.scanRoot), abs);
+      return !r || r.startsWith('..') || isAbsolute(r);
+    });
+    if (escaped.length) {
+      return { ok: false, error: `Rs-Op transaction rejected: path escapes project root: ${escaped.join(', ')}` };
+    }
+  }
   const writtenFiles = [];
   const createdFiles = [];
   let txId = null;

@@ -342,6 +342,16 @@ function handleToolCall(name, rawArgs = {}) {
       };
     }
 
+    if (name === 'tsop_rename' || name === 'tsop_signature' || name === 'tsop_move') {
+      // Shortcut tools build a single DSL line: any line break would let an argument inject extra ops.
+      for (const k of ['file', 'oldName', 'newName', 'funcName', 'paramDecl', 'callArg', 'paramName', 'paramOrder', 'fromFile', 'symbol', 'toFile']) {
+        const v = args[k];
+        if (v !== undefined && v !== null && (typeof v !== 'string' || /[\r\n\u2028\u2029\0]/.test(v))) {
+          throw new Error(`Invalid argument "${k}": must be a single-line string (line breaks are not allowed in shortcut tools).`);
+        }
+      }
+    }
+
     if (name === 'tsop_rename') {
       const opLine = `@rename ${args.file} ${args.oldName} -> ${args.newName}`;
       const res = executeTransactionOnDisk(args.projectDir, opLine, {
@@ -646,18 +656,25 @@ export function startMcpStdioServer() {
       if (start > 0) buf = buf.subarray(start);
       if (buf.length === 0) return;
 
-      if (buf.subarray(0, 15).toString('ascii').toLowerCase().startsWith('content-length:')) {
+      const headHint = buf.subarray(0, 200).toString('ascii').toLowerCase();
+      const looksHeaderFramed = /^(content-length|content-type):/.test(headHint) && headHint.includes('content-length:');
+      if (looksHeaderFramed) {
         framingMode = 'content-length';
-        const headerEnd = buf.indexOf('\r\n\r\n');
+        let headerEnd = buf.indexOf('\r\n\r\n');
+        let sepLen = 4;
+        if (headerEnd === -1) {
+          headerEnd = buf.indexOf('\n\n');
+          sepLen = 2;
+        }
         if (headerEnd === -1) return;
         const headerStr = buf.subarray(0, headerEnd).toString('ascii');
         const m = headerStr.match(/content-length:\s*(\d+)/i);
         if (!m) {
-          buf = buf.subarray(headerEnd + 4);
+          buf = buf.subarray(headerEnd + sepLen);
           continue;
         }
         const len = parseInt(m[1], 10);
-        const bodyStart = headerEnd + 4;
+        const bodyStart = headerEnd + sepLen;
         if (buf.length < bodyStart + len) return;
         const body = buf.subarray(bodyStart, bodyStart + len).toString('utf8');
         buf = buf.subarray(bodyStart + len);
@@ -681,6 +698,12 @@ export function startMcpStdioServer() {
   });
 
   process.stdin.on('end', () => {
+    // A final NDJSON message without a trailing newline must still be handled.
+    if (buf.length > 0) {
+      const tail = buf.toString('utf8').trim();
+      buf = Buffer.alloc(0);
+      if (tail && !/^content-(length|type):/i.test(tail)) parseAndDispatch(tail);
+    }
     // Let queued stdout writes flush (piped stdout is async on some platforms) before exiting.
     if (process.stdout.writableLength > 0) process.stdout.once('drain', () => process.exit(0));
     else process.exit(0);

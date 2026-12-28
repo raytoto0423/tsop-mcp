@@ -867,12 +867,18 @@ export class IncrementalTsSession {
 }
 
 export function getOrCreateSession(cacheKey, filesMap, compilerOptions = {}) {
+  const optsKey = JSON.stringify(compilerOptions || {});
   if (cacheKey && SESSION_CACHE.has(cacheKey)) {
     const session = SESSION_CACHE.get(cacheKey);
-    session.sync(filesMap);
-    return { session, cacheHit: true };
+    if (session._optsKey === optsKey) {
+      session.sync(filesMap);
+      return { session, cacheHit: true };
+    }
+    // tsconfig / compiler options changed on disk: the cached language service would use stale settings
+    SESSION_CACHE.delete(cacheKey);
   }
   const session = new IncrementalTsSession(filesMap, compilerOptions);
+  session._optsKey = optsKey;
   if (cacheKey) {
     if (SESSION_CACHE.size > 12) {
       const oldest = SESSION_CACHE.keys().next().value;
@@ -1269,6 +1275,23 @@ const hasEffect = (n) => {
   return eff;
 };
 
+// Stricter than hasEffect: property reads (getters), element access, template/operator coercion and
+// object/array literals with computed keys can all run user code, so only trivially pure expressions pass.
+function mayRunUserCode(n) {
+  if (isLiteralish(n)) return false;
+  if (ts.isIdentifier(n) || n.kind === ts.SyntaxKind.ThisKeyword) return false;
+  if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return false;
+  if (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n) || ts.isSatisfiesExpression?.(n)) return mayRunUserCode(n.expression);
+  if (ts.isTypeOfExpression(n)) return mayRunUserCode(n.expression);
+  if (ts.isArrayLiteralExpression(n)) return n.elements.some((e) => ts.isSpreadElement(e) || mayRunUserCode(e));
+  if (ts.isObjectLiteralExpression(n)) {
+    return n.properties.some((pr) =>
+      !(ts.isPropertyAssignment(pr) && !ts.isComputedPropertyName(pr.name) && !mayRunUserCode(pr.initializer)) &&
+      !(ts.isShorthandPropertyAssignment(pr)) && !ts.isMethodDeclaration(pr));
+  }
+  return true;
+}
+
 function findFunctionTargets(sf, funcName) {
   const [topName, memberName] = funcName.split('.');
   const decls = [];
@@ -1402,6 +1425,42 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
       throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is already declared in scope at ${rel}. Choose a different name.`);
     }
   }
+  // Member rename guard: a related class (ancestor/descendant) that already has a member named newName
+  // would be silently overridden/overriding after the rename.
+  {
+    const par = idNode.parent;
+    const container = par && par.parent;
+    const isMember = par && par.name === idNode && container && (ts.isClassDeclaration(container) || ts.isClassExpression(container) || ts.isInterfaceDeclaration(container)) && !ts.isConstructorDeclaration(par);
+    if (isMember) {
+      const memberNameOf = (m) => (m.name && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isPrivateIdentifier(m.name)) ? m.name.text : null);
+      const symOf = (d) => (d.name ? checker.getSymbolAtLocation(d.name) : null);
+      const ancestors = (d, seen = new Set()) => {
+        const sym = symOf(d);
+        if (!sym) return seen;
+        const t = checker.getDeclaredTypeOfSymbol(sym);
+        for (const b of (t && t.getBaseTypes && t.getBaseTypes()) || []) {
+          const bs = b.symbol;
+          if (bs && !seen.has(bs)) { seen.add(bs); for (const bd of bs.declarations || []) if (ts.isClassLike(bd) || ts.isInterfaceDeclaration(bd)) ancestors(bd, seen); }
+        }
+        return seen;
+      };
+      const cSym = symOf(container);
+      const cAnc = ancestors(container);
+      for (const psf of program.getSourceFiles()) {
+        if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
+        (function scan(n) {
+          if ((ts.isClassDeclaration(n) || ts.isClassExpression(n) || ts.isInterfaceDeclaration(n)) && n !== container) {
+            const dSym = symOf(n);
+            const related = (dSym && cAnc.has(dSym)) || (cSym && ancestors(n).has(cSym));
+            if (related && n.members.some((m) => memberNameOf(m) === newName)) {
+              throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: related class ${n.name ? n.name.text : '(anonymous)'} already has a member ${newName} (it would override or be overridden).`);
+            }
+          }
+          ts.forEachChild(n, scan);
+        })(psf);
+      }
+    }
+  }
   return applySpans(filesMap, editsByFile);
 }
 
@@ -1423,17 +1482,31 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
     editsByFile.get(rel).push({ start, end, newText });
   };
 
-  const newName = (String(paramDecl).match(/^\s*(?:\.\.\.)?([A-Za-z_$][\w$]*)/) || [])[1];
-  if (newName) {
+  // Collect every binding name the new parameter introduces (plain, rest, destructured, constructor modifiers, Unicode).
+  const newNames = [];
+  {
+    const psf = ts.createSourceFile('__p.ts', `function __f(${paramDecl}) {}`, ts.ScriptTarget.ESNext, true);
+    const fdecl = psf.statements[0];
+    if (!fdecl || !ts.isFunctionDeclaration(fdecl) || fdecl.parameters.length !== 1 || psf.statements.length !== 1) {
+      throw new Error(`@addparam: cannot parse parameter declaration "${paramDecl}" (expected exactly one parameter)`);
+    }
+    (function collect(n) {
+      if (ts.isIdentifier(n)) newNames.push(n.text);
+      else if (ts.isObjectBindingPattern(n) || ts.isArrayBindingPattern(n)) n.elements.forEach((e) => { if (ts.isBindingElement(e)) collect(e.name); });
+    })(fdecl.parameters[0].name);
+  }
+  if (newNames.length) {
+    const nameSet = new Set(newNames);
     for (const fn of decls) {
-      if (!fn.body) continue;
       let clash = false;
-      (function walk(n) {
+      const walk = (n) => {
         if (clash) return;
-        if (ts.isIdentifier(n) && n.text === newName && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(n.parent && ts.isPropertyAssignment(n.parent) && n.parent.name === n)) clash = true;
+        if (ts.isIdentifier(n) && nameSet.has(n.text) && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(n.parent && ts.isPropertyAssignment(n.parent) && n.parent.name === n)) clash = true;
         ts.forEachChild(n, walk);
-      })(fn.body);
-      if (clash) throw new Error(`@addparam: name "${newName}" is already used inside ${funcName}; the new parameter would shadow an outer variable. Pick another name.`);
+      };
+      if (fn.body) walk(fn.body);
+      for (const prm of fn.parameters) walk(prm);
+      if (clash) throw new Error(`@addparam: name "${newNames.join(', ')}" is already used inside ${funcName}; the new parameter would shadow an outer variable. Pick another name.`);
     }
   }
   for (const fn of decls) {
@@ -1443,7 +1516,13 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
       addEdit(relFile, at, at, paramDecl);
     } else {
       const last = fn.parameters[fn.parameters.length - 1];
-      addEdit(relFile, last.getEnd(), last.getEnd(), `, ${paramDecl}`);
+      const afterLast = filesMap[relFile].slice(last.getEnd()).replace(/^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*/, '');
+      if (ts.isArrowFunction(fn) && fn.parameters.length === 1 && afterLast.startsWith('=>') && !(ts.isIdentifier(last.name) === false)) {
+        // `x => ...` has no parentheses: wrap the parameter list
+        addEdit(relFile, last.getStart(sf), last.getEnd(), `(${filesMap[relFile].slice(last.getStart(sf), last.getEnd())}, ${paramDecl})`);
+      } else {
+        addEdit(relFile, last.getEnd(), last.getEnd(), `, ${paramDecl}`);
+      }
     }
   }
 
@@ -1571,7 +1650,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
     if (paramIdx >= ps.length) continue;
     const p = ps[paramIdx];
     if (ps.length === 1) {
-      addEdit(relFile, p.getStart(sf), p.getEnd(), '');
+      addEdit(relFile, p.getStart(sf), fn.parameters.length === 1 && fn.parameters.hasTrailingComma ? fn.parameters.end : p.getEnd(), '');
     } else if (paramIdx === ps.length - 1) {
       const prev = ps[paramIdx - 1];
       addEdit(relFile, prev.getEnd(), p.getEnd(), '');
@@ -1592,6 +1671,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
       const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
       if (!callNode) {
         const kind = classifyNonCallRef(rSf, ref.textSpan.start);
+        if (kind === 'alias') throw new Error(`@dropparam cannot safely drop: ${funcName} is aliased (const g = ${funcName}) in ${rRel}, so calls through the alias cannot be found`);
         if (kind === 'method') throw new Error(`@dropparam cannot safely drop: ${funcName} is used with bind/call/apply in ${rRel}`);
         if (kind === 'value') throw new Error(`@dropparam cannot safely drop: ${funcName} is passed or stored as a value (not called) in ${rRel}, so its callers cannot all be found`);
         continue;
@@ -1604,9 +1684,9 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
       if (args.slice(0, paramIdx + 1).some((x) => ts.isSpreadElement(x))) throw new Error(`@dropparam cannot safely drop with a spread argument in ${rRel}`);
       if (paramIdx >= args.length) continue;
       const a = args[paramIdx];
-      if (hasEffect(a)) throw new Error(`@dropparam cannot drop: the argument has side effects at a call in ${rRel}. Hoist it into a variable first.`);
+      if (hasEffect(a) || mayRunUserCode(a)) throw new Error(`@dropparam cannot drop: the argument may have side effects (call, getter, coercion) at a call in ${rRel}. Hoist it into a variable first.`);
       if (args.length === 1) {
-        addEdit(rRel, a.getStart(rSf), a.getEnd(), '');
+        addEdit(rRel, a.getStart(rSf), args.hasTrailingComma ? args.end : a.getEnd(), '');
       } else if (paramIdx === args.length - 1) {
         const prev = args[paramIdx - 1];
         addEdit(rRel, prev.getEnd(), a.getEnd(), '');
@@ -1662,12 +1742,25 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
     if (restIdx >= 0 && perm[perm.length - 1] !== restIdx) throw new Error(`@reorderparam cannot move the rest parameter of ${funcName}; it must stay last`);
     // Default initializers run in parameter order: reordering is only safe when at most one is non-literal and it reads no sibling.
     const sibNames = new Set(oldNames);
-    const nonLit = ps.filter((p) => p.initializer && !isLiteralish(p.initializer));
+    const patternInits = (p) => {
+      const out = [];
+      if (p.initializer) out.push(p.initializer);
+      (function w(n) {
+        if (ts.isBindingElement(n) && n.initializer) out.push(n.initializer);
+        if (ts.isComputedPropertyName(n)) out.push(n.expression);
+        ts.forEachChild(n, w);
+      })(p.name);
+      return out;
+    };
+    const nonLit = ps.filter((p) => patternInits(p).some((e) => !isLiteralish(e)));
     if (nonLit.length > 1) throw new Error(`@reorderparam cannot safely reorder: ${funcName} has several non-literal default values whose evaluation order would change`);
     for (const p of nonLit) {
       let reads = false;
-      (function w(n) { if (ts.isIdentifier(n) && sibNames.has(n.text)) reads = true; ts.forEachChild(n, w); })(p.initializer);
-      if (reads || hasEffect(p.initializer)) throw new Error(`@reorderparam cannot safely reorder: default value of ${p.name.getText(sf)} has side effects or reads another parameter`);
+      for (const init of patternInits(p)) {
+        (function w(n) { if (ts.isIdentifier(n) && sibNames.has(n.text)) reads = true; ts.forEachChild(n, w); })(init);
+        if (hasEffect(init) || mayRunUserCode(init) && !isLiteralish(init)) reads = true;
+      }
+      if (reads) throw new Error(`@reorderparam cannot safely reorder: default value of ${p.name.getText(sf)} has side effects or reads another parameter`);
     }
   }
 
@@ -1685,6 +1778,7 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
     addEdit(relFile, ps[0].getStart(sf), ps[ps.length - 1].getEnd(), reordered);
   }
 
+  const rChecker = program.getTypeChecker();
   const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
   const seenCalls = new Set();
   const callsByFile = new Map(); // rel -> [{ s, e, sf, args: [{s,e}] }]
@@ -1718,7 +1812,32 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
         // Property reads may hit getters, so at most one non-trivial argument is allowed, and then the rest must be literals.
         const trivial = (a) => isLiteralish(a) || ts.isIdentifier(a) || a.kind === ts.SyntaxKind.ThisKeyword || ts.isArrowFunction(a) || ts.isFunctionExpression(a);
         const nontrivial = args.filter((a) => !trivial(a));
-        const ok = nontrivial.length === 0 || (nontrivial.length === 1 && (!hasEffect(nontrivial[0]) ? args.every((a) => a === nontrivial[0] || isLiteralish(a) || ts.isIdentifier(a)) : args.every((a) => a === nontrivial[0] || isLiteralish(a))));
+        // A single non-trivial arg (getter / call / coercion) may mutate a variable another argument reads, so everything else must be a literal.
+        // Identifiers bound once (const / import / function / class) cannot be changed by a getter, so they may stay.
+        const stableId = (a) => {
+          if (!ts.isIdentifier(a)) return false;
+          const sym = rChecker.getSymbolAtLocation(a);
+          if (!sym) return false;
+          if (sym.flags & ts.SymbolFlags.Alias) return true;
+          const d = sym.valueDeclaration;
+          if (!d) return false;
+          if (ts.isVariableDeclaration(d) && (d.parent.flags & ts.NodeFlags.Const)) return true;
+          if (ts.isParameter(d) || ts.isVariableDeclaration(d)) {
+            // local let/var/param: stable only when nothing in this file ever assigns to that name
+            const exported = ts.isVariableDeclaration(d) && d.parent.parent && ts.isVariableStatement(d.parent.parent) && d.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+            if (exported) return false;
+            let written = false;
+            (function w(n) {
+              if (written) return;
+              if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment && ts.isIdentifier(n.left) && n.left.text === a.text) written = true;
+              else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && ts.isIdentifier(n.operand) && n.operand.text === a.text) written = true;
+              ts.forEachChild(n, w);
+            })(rSf);
+            return !written;
+          }
+          return ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d) || ts.isEnumDeclaration(d);
+        };
+        const ok = nontrivial.length === 0 || (nontrivial.length === 1 && args.every((a) => a === nontrivial[0] || isLiteralish(a) || stableId(a)));
         if (!ok) throw new Error(`@reorderparam cannot safely reorder arguments whose evaluation order may matter (calls, getters, side effects) in ${rRel}. Hoist them into variables first.`);
       }
       if (!callsByFile.has(rRel)) callsByFile.set(rRel, []);
@@ -1831,7 +1950,23 @@ function collectReferencedIdentifiers(nodes, sf) {
   return refs;
 }
 
+function prependAfterShebang(text, header) {
+  if (!header) return text;
+  if (text.startsWith('#!')) {
+    const nl = text.indexOf('\n');
+    if (nl === -1) return text + '\n' + header;
+    return text.slice(0, nl + 1) + header + text.slice(nl + 1);
+  }
+  return header + text;
+}
+
 export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {}) {
+  const normRel = (r) => {
+    const n = posix.normalize(String(r).replace(/\\/g, '/'));
+    return n.startsWith('./') ? n.slice(2) : n;
+  };
+  fromRel = normRel(fromRel);
+  toRel = normRel(toRel);
   if (!filesMap[fromRel]) throw new Error(`Unknown source file: ${fromRel}`);
   if (fromRel === toRel) throw new Error(`@move source and destination are identical: ${fromRel}`);
   const fromSrc = filesMap[fromRel];
@@ -1969,6 +2104,12 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
     if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+    if (start === 0 && end === 0 && typeof filesMap[rel] === 'string' && filesMap[rel].startsWith('#!')) {
+      // keep the shebang as the very first line
+      const nl = filesMap[rel].indexOf('\n');
+      start = end = nl === -1 ? filesMap[rel].length : nl + 1;
+      if (nl === -1) newText = '\n' + newText;
+    }
     editsByFile.get(rel).push({ start, end, newText });
   };
 
@@ -2003,21 +2144,50 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
 
   // Filter out imports already present in toRel
   const boundInTo = new Set();
+  const boundInfo = new Map(); // local name -> { vp, typeOnly }
   if (toSf) for (const st of toSf.statements) {
     if (!ts.isImportDeclaration(st) || !st.importClause) continue;
     const ic = st.importClause;
-    if (ic.name) boundInTo.add(ic.name.text);
+    const vpTo = ts.isStringLiteral(st.moduleSpecifier)
+      ? (st.moduleSpecifier.text.startsWith('.') ? resolveAnySpecVPath(toVPath(toRel), st.moduleSpecifier.text, vfsLookup, extraOpts) || st.moduleSpecifier.text : st.moduleSpecifier.text)
+      : null;
+    const note = (n, typeOnly) => { boundInTo.add(n); boundInfo.set(n, { vp: vpTo, typeOnly: !!typeOnly }); };
+    if (ic.name) note(ic.name.text, ic.isTypeOnly);
     if (ic.namedBindings) {
-      if (ts.isNamespaceImport(ic.namedBindings)) boundInTo.add(ic.namedBindings.name.text);
-      else for (const el of ic.namedBindings.elements) boundInTo.add(el.name.text);
+      if (ts.isNamespaceImport(ic.namedBindings)) note(ic.namedBindings.name.text, ic.isTypeOnly);
+      else for (const el of ic.namedBindings.elements) note(el.name.text, ic.isTypeOnly || el.isTypeOnly);
     }
   }
+  for (const dn of existingToDeclared.keys()) {
+    if (movedRefs.has(dn) && fromImports.has(dn)) {
+      throw new Error(`@move conflict: ${toRel} already declares ${dn}, which the moved code imports from another module`);
+    }
+  }
+  const checkBoundConflict = (name, lineSpec, lineTypeOnly) => {
+    const info = boundInfo.get(name);
+    if (!info) return;
+    const lineVp = lineSpec.startsWith('.') ? resolveAnySpecVPath(toVPath(toRel), lineSpec, vfsLookup, extraOpts) || lineSpec : lineSpec;
+    if (info.vp !== lineVp) {
+      throw new Error(`@move conflict: ${toRel} already imports "${name}" from a different module than the moved code needs`);
+    }
+    if (info.typeOnly && !lineTypeOnly) {
+      throw new Error(`@move conflict: ${toRel} imports "${name}" as type-only but the moved code needs it as a value`);
+    }
+  };
   const filteredToImports = [];
   for (const line of toImportLines) {
     if (existingTo.includes(line.trim())) continue;
     const lsf = ts.createSourceFile('x.ts', line, ts.ScriptTarget.ESNext, true);
     const ist = lsf.statements[0];
     const ic = ist && ts.isImportDeclaration(ist) ? ist.importClause : null;
+    if (ic && ts.isStringLiteral(ist.moduleSpecifier)) {
+      const q0 = ist.moduleSpecifier.text;
+      if (ic.name) checkBoundConflict(ic.name.text, q0, ic.isTypeOnly);
+      if (ic.namedBindings) {
+        if (ts.isNamespaceImport(ic.namedBindings)) checkBoundConflict(ic.namedBindings.name.text, q0, ic.isTypeOnly);
+        else for (const el of ic.namedBindings.elements) checkBoundConflict(el.name.text, q0, ic.isTypeOnly || el.isTypeOnly);
+      }
+    }
     if (ic && ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
       const keep = ic.namedBindings.elements.filter((el) => !boundInTo.has(el.name.text));
       if (keep.length === 0) continue;
@@ -2038,7 +2208,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   } else {
     const header = filteredToImports.length ? filteredToImports.join('\n') + '\n' : '';
     const sep = existingTo.endsWith('\n\n') ? '' : existingTo.endsWith('\n') ? '\n' : '\n\n';
-    nextToContent = header + existingTo + sep + movedCode + '\n';
+    nextToContent = prependAfterShebang(existingTo + sep + movedCode + '\n', header);
   }
 
   // 6. Rewrite imports & barrel re-exports in ALL other files in the repository
@@ -2135,7 +2305,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     const rewrittenTo = updated[toRel];
     const header = filteredToImports.filter((l) => !rewrittenTo.includes(l.trim())).join('\n');
     const sep = rewrittenTo.endsWith('\n\n') ? '' : rewrittenTo.endsWith('\n') ? '\n' : '\n\n';
-    updated[toRel] = (header ? header + '\n' : '') + rewrittenTo + sep + movedCode + '\n';
+    updated[toRel] = prependAfterShebang(rewrittenTo + sep + movedCode + '\n', header ? header + '\n' : '');
   } else {
     updated[toRel] = nextToContent;
   }
@@ -2265,15 +2435,16 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
       const [, relFile, sym] = m;
       const body = [];
       let inBlock = false;
+      let closed = false;
       while (++i < lines.length) {
         if (!inBlock && lines[i].trim() === '<<<') {
           inBlock = true;
           continue;
         }
-        if (inBlock && lines[i].trim() === '>>>') break;
+        if (inBlock && lines[i].trim() === '>>>') { closed = true; break; }
         if (inBlock) body.push(lines[i]);
       }
-      if (!inBlock || !body.length) throw new Error(`Malformed @replace block for ${sym}`);
+      if (!inBlock || !closed || !body.length) throw new Error(`Malformed @replace block for ${sym}`);
       cur = opReplaceSymbol(cur, relFile, sym, body.join('\n'));
       executedOps.push({ op: 'replace', file: relFile, symbol: sym });
     } else {
@@ -2601,6 +2772,17 @@ export function undoTransactionOnDisk(rootDir, opts = {}) {
 
   const scanRoot = target.subDir ? resolve(absRoot, target.subDir) : absRoot;
   const conflicts = [];
+
+  {
+    const rootR = resolve(absRoot);
+    const bad = [scanRoot, ...target.changedFiles.map((rel) => resolve(scanRoot, rel))].filter((abs) => {
+      const r = relative(rootR, abs);
+      return r.startsWith('..') || isAbsolute(r);
+    });
+    if (bad.length) {
+      return { ok: false, txId: target.txId, error: 'Undo rejected: journal references paths outside the project root.' };
+    }
+  }
 
   for (const rel of target.changedFiles) {
     const full = join(scanRoot, rel);
@@ -3375,6 +3557,32 @@ export function verifyReceipt(rootDir, opts = {}) {
     if (resolvedPubPem) {
       const sigRes = verifyReceiptSignature(payload, signature, resolvedPubPem);
       signatureStatus = sigRes.valid ? 'VALID' : 'INVALID';
+      if (sigRes.valid) {
+        // keyId inside the signature object is NOT covered by the signature: always re-derive it
+        // from the key that actually verified, reject mismatches, and re-check revocation on it.
+        if (sigRes.keyIdMatches === false) {
+          return {
+            ok: false,
+            status: 'INVALID_SIGNATURE',
+            txId: receipt.txId,
+            receiptHash,
+            signatureStatus: 'INVALID',
+            error: `signature.keyId (${signature.keyId}) does not match the verifying key (${sigRes.keyId}).`,
+          };
+        }
+        const revokedEntry = loadTrustStore(absRoot).keys.find((k) => k.keyId === sigRes.keyId && k.status === 'revoked');
+        if (revokedEntry) {
+          return {
+            ok: false,
+            status: 'KEY_REVOKED',
+            txId: receipt.txId,
+            receiptHash,
+            signatureStatus: 'REVOKED',
+            signer: { keyId: revokedEntry.keyId, owner: revokedEntry.owner, role: revokedEntry.role, revokedAt: revokedEntry.revokedAt, revokedReason: revokedEntry.revokedReason },
+            error: `Signing key ${revokedEntry.keyId} (${revokedEntry.owner}) has been revoked: ${revokedEntry.revokedReason || 'revoked'}.`,
+          };
+        }
+      }
       if (!sigRes.valid) {
         return {
           ok: false,
@@ -3432,7 +3640,10 @@ export function verifyReceipt(rootDir, opts = {}) {
     }
     const curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
     const actualFileHash = sha256(curNorm);
-    if (expectedFileHash && actualFileHash !== expectedFileHash) {
+    if (!expectedFileHash) {
+      drifts.push({ file: rel, reason: 'missing_expected_hash' });
+      fileResults.push({ file: rel, ok: false, reason: 'missing_expected_hash' });
+    } else if (actualFileHash !== expectedFileHash) {
       drifts.push({ file: rel, reason: 'hash_mismatch', expected: expectedFileHash, actual: actualFileHash });
       fileResults.push({ file: rel, ok: false, reason: 'hash_mismatch', expected: expectedFileHash, actual: actualFileHash });
     } else {

@@ -10,7 +10,7 @@ import {
   existsSync,
   mkdirSync,
 } from 'node:fs';
-import { join, relative, dirname, resolve, extname } from 'node:path';
+import { join, relative, dirname, resolve, extname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ENGINE_VERSION,
@@ -180,6 +180,16 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
     };
   }
 
+  {
+    const escaped = Object.keys(afterFiles).filter((rel) => {
+      const abs = resolve(proj.scanRoot, rel);
+      const r = relative(resolve(proj.scanRoot), abs);
+      return !r || r.startsWith('..') || isAbsolute(r);
+    });
+    if (escaped.length) {
+      return { ok: false, error: `Py-Op transaction rejected: path escapes project root: ${escaped.join(', ')}` };
+    }
+  }
   const writtenFiles = [];
   const createdFiles = [];
   let txId = null;
