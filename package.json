@@ -72,7 +72,7 @@
     "cli": "node ./Gemini-tsop-cli.mjs",
     "demo": "node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json",
     "test:mcp": "node ./Gemini-mcp-tools-test.mjs",
-    "test:bugfix": "node ./Claude-v055-bugfix-test.mjs && node ./Claude-v056-bugfix-test.mjs",
+    "test:bugfix": "node ./Claude-v055-bugfix-test.mjs && node ./Claude-v056-bugfix-test.mjs && node ./Claude-v057-bugfix-test.mjs",
     "bench:schema": "node ./Gemini-mcp-schema-bench.mjs --max-tokens 3500",
     "test:smoke": "node ./Gemini-tsop-cli.mjs --version && node ./Gemini-tsop-cli.mjs --help && node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json"
   },

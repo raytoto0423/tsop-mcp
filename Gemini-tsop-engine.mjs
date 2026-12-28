@@ -2399,6 +2399,30 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
   return { ...filesMap, [relFile]: src.slice(0, start) + newCode.trim() + src.slice(end) };
 }
 
+// Parses "@addparam FILE FUNC (param decl) [call:EXPR]" with a balanced-paren scan so types like
+// "cb: (n: number) => number" survive. Returns [line, file, func, param, call?] or null.
+function parseAddParamLine(line) {
+  const head = line.match(/^@addparam\s+(\S+)\s+([\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d.]*)\s*\(/u);
+  if (!head) return null;
+  const open = head[0].length - 1;
+  let depth = 0, q = null, end = -1;
+  for (let k = open; k < line.length; k++) {
+    const c = line[k];
+    if (q) { if (c === '\\') k++; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')') { depth--; if (depth === 0) { end = k; break; } }
+  }
+  if (end < 0) return null;
+  const param = line.slice(open + 1, end).trim();
+  if (!param) return null;
+  const rest = line.slice(end + 1);
+  if (!rest.trim()) return [line, head[1], head[2], param, undefined];
+  const cm = rest.match(/^\s+call:(.+)$/);
+  if (!cm) return null;
+  return [line, head[1], head[2], param, cm[1].trim()];
+}
+
 export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = null) {
   const text = rawText.replace(/^```\w*\n?|```\s*$/gm, '').trim();
   let cur = { ...filesMap };
@@ -2413,11 +2437,9 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
       cur = opRename(cur, m[1], m[2], m[3], extraOpts, session);
       executedOps.push({ op: 'rename', file: m[1], from: m[2], to: m[3] });
-    } else if (
-      (m = line.match(/^@addparam\s+(\S+)\s+([\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d.]*)\s*\(([^)]+)\)(?:\s+call:(.+))?$/u))
-    ) {
-      cur = opAddParam(cur, m[1], m[2], m[3].trim(), m[4]?.trim() || '_', extraOpts, session);
-      executedOps.push({ op: 'addparam', file: m[1], func: m[2], param: m[3].trim(), call: m[4]?.trim() || '_' });
+    } else if ((m = parseAddParamLine(line))) {
+      cur = opAddParam(cur, m[1], m[2], m[3], m[4] || '_', extraOpts, session);
+      executedOps.push({ op: 'addparam', file: m[1], func: m[2], param: m[3], call: m[4] || '_' });
     } else if ((m = line.match(/^@dropparam\s+(\S+)\s+(\S+)\s+(\S+)$/))) {
       cur = opDropParam(cur, m[1], m[2], m[3], extraOpts, session);
       executedOps.push({ op: 'dropparam', file: m[1], func: m[2], param: m[3] });

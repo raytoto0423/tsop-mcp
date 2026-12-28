@@ -4,6 +4,7 @@
 # Supports: map, @rename (Symbol | Class.method), @addparam (Func | Class.method + call-site args), @move
 
 import ast
+import os
 import io
 import json
 import sys
@@ -209,6 +210,97 @@ def find_import_name_token(tokens, import_node, old_name):
     return None
 
 
+def build_parent_map(tree):
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    return parents
+
+
+def _enclosing(node, parents, kinds):
+    cur = parents.get(node)
+    while cur is not None:
+        if isinstance(cur, kinds):
+            return cur
+        cur = parents.get(cur)
+    return None
+
+
+def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, _depth=0):
+    """Best-effort receiver typing: 'target' (the renamed class), 'other' (another project class) or 'unknown'."""
+    if _depth > 3:
+        return "unknown"
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        if expr.func.id == cls_name:
+            return "target"
+        if expr.func.id in project_classes:
+            return "other"
+        return "unknown"
+    if not isinstance(expr, ast.Name):
+        return "unknown"
+    name = expr.id
+    if name == cls_name:
+        return "target"
+    if name in project_classes:
+        return "other"
+    if name in ("self", "cls"):
+        enc = _enclosing(expr, parents, (ast.ClassDef,))
+        if enc is None:
+            return "unknown"
+        if enc.name == cls_name and in_target_file:
+            return "target"
+        for b in enc.bases:
+            if isinstance(b, ast.Name) and b.id == cls_name:
+                return "target"
+        return "other"
+    scope = _enclosing(expr, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
+    if scope is None:
+        scope = parents.get(expr)
+        while scope is not None and not isinstance(scope, ast.Module):
+            scope = parents.get(scope)
+    if scope is None:
+        return "unknown"
+    kinds = []
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        allargs = list(scope.args.args) + list(scope.args.kwonlyargs) + list(getattr(scope.args, "posonlyargs", []))
+        for a in allargs:
+            if a.arg == name and a.annotation is not None:
+                ann = a.annotation
+                if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+                    aid = ann.value
+                elif isinstance(ann, ast.Name):
+                    aid = ann.id
+                else:
+                    aid = None
+                if aid == cls_name:
+                    kinds.append("target")
+                elif aid in project_classes:
+                    kinds.append("other")
+                else:
+                    kinds.append("unknown")
+    for n in ast.walk(scope):
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+            kinds.append(classify_receiver(n.value, parents, project_classes, cls_name, in_target_file, _depth + 1))
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name:
+            if n.value is not None:
+                kinds.append(classify_receiver(n.value, parents, project_classes, cls_name, in_target_file, _depth + 1))
+            else:
+                kinds.append("unknown")
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.NamedExpr)):
+            for sub in ast.walk(n):
+                if isinstance(sub, ast.Name) and sub.id == name and isinstance(sub.ctx, ast.Store):
+                    kinds.append("unknown")
+                    break
+    if not kinds:
+        return "unknown"
+    if all(k == "target" for k in kinds):
+        return "target"
+    if all(k == "other" for k in kinds):
+        return "other"
+    return "unknown"
+
+
 def op_rename(files, target_file, symbol, new_name):
     if target_file not in files:
         raise ValueError("Target Python file not found: {}".format(target_file))
@@ -234,6 +326,17 @@ def op_rename(files, target_file, symbol, new_name):
         if found_cls is None or found_method is None:
             raise ValueError("Class method {} not found in {}".format(symbol, target_file))
 
+        project_classes = set()
+        other_owners = []
+        for rel0, src0 in files.items():
+            for cn in ast.walk(ast.parse(src0, filename=rel0)):
+                if isinstance(cn, ast.ClassDef):
+                    project_classes.add(cn.name)
+                    if not (rel0 == target_file and cn.name == cls_name):
+                        if any(isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef)) and it.name == method_name for it in cn.body):
+                            other_owners.append(cn.name)
+        project_classes.discard(cls_name)
+
         next_files = dict(files)
         for rel, src in files.items():
             tree = ast.parse(src, filename=rel)
@@ -250,8 +353,16 @@ def op_rename(files, target_file, symbol, new_name):
                                 if tok:
                                     edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, method_name))
 
+            parents = build_parent_map(tree)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == method_name:
+                    kind = classify_receiver(node.value, parents, project_classes, cls_name, rel == target_file)
+                    if kind == "other":
+                        continue
+                    if kind == "unknown" and other_owners:
+                        raise ValueError(
+                            "Ambiguous method rename: '{}.{}' at {}:{} cannot be told apart from {}.{} (receiver type unknown). Add a type annotation or rename manually.".format(
+                                cls_name, method_name, rel, node.lineno, other_owners[0], method_name))
                     tok = find_attr_token(tokens, node, method_name, lines=lines)
                     if tok:
                         edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, method_name))
@@ -500,6 +611,87 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
     return next_files
 
 
+def _bound_names_of_top(stmt):
+    names = []
+    if isinstance(stmt, ast.Import):
+        for a in stmt.names:
+            names.append(a.asname or a.name.split(".")[0])
+    elif isinstance(stmt, ast.ImportFrom):
+        for a in stmt.names:
+            names.append(a.asname or a.name)
+    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        names.append(stmt.name)
+    elif isinstance(stmt, ast.Assign):
+        for t in stmt.targets:
+            for sub in ast.walk(t):
+                if isinstance(sub, ast.Name):
+                    names.append(sub.id)
+    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        names.append(stmt.target.id)
+    return names
+
+
+def collect_move_dependencies(tree_from, target_node, from_file, to_file, existing_to_src):
+    used = set()
+    local = set()
+    for n in ast.walk(target_node):
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load):
+                used.add(n.id)
+            else:
+                local.add(n.id)
+        elif isinstance(n, ast.arg):
+            local.add(n.arg)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n is not target_node:
+            local.add(n.name)
+    needed = used - local
+    try:
+        to_tree = ast.parse(existing_to_src) if existing_to_src else ast.Module(body=[], type_ignores=[])
+    except SyntaxError:
+        to_tree = ast.Module(body=[], type_ignores=[])
+    to_bound = set()
+    for st in to_tree.body:
+        to_bound.update(_bound_names_of_top(st))
+    imports = []
+    dep_errors = []
+    for st in tree_from.body:
+        if st is target_node:
+            continue
+        bound = _bound_names_of_top(st)
+        hit = [b for b in bound if b in needed]
+        if not hit:
+            continue
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            if isinstance(st, ast.ImportFrom) and (st.level or 0) > 0:
+                if os.path.dirname(from_file) != os.path.dirname(to_file):
+                    dep_errors.append("relative import '{}'".format(hit[0]))
+                    continue
+            if isinstance(st, ast.ImportFrom) and st.module == "__future__":
+                continue
+            keep = []
+            for a in st.names:
+                b = a.asname or (a.name if isinstance(st, ast.ImportFrom) else a.name.split(".")[0])
+                if b in needed and b not in to_bound:
+                    keep.append(a)
+            if not keep:
+                continue
+            spec = ", ".join("{} as {}".format(a.name, a.asname) if a.asname else a.name for a in keep)
+            if isinstance(st, ast.Import):
+                imports.append("import {}".format(spec))
+            else:
+                imports.append("from {}{} import {}".format("." * (st.level or 0), st.module or "", spec))
+        else:
+            if any(b not in to_bound for b in hit):
+                dep_errors.append(hit[0])
+    return imports, dep_errors
+
+
+def insert_imports(imports, extracted, existing_to_src):
+    # Imports are placed above the moved code; when to_file already has content they sit right before the moved block
+    # (module-level imports anywhere above their first use are valid Python).
+    return "\n".join(imports) + "\n\n\n" + extracted
+
+
 def op_move(files, from_file, symbol, to_file):
     if from_file not in files:
         raise ValueError("Source Python file not found: {}".format(from_file))
@@ -541,6 +733,12 @@ def op_move(files, from_file, symbol, to_file):
             new_from_src = "from {} import {}\n{}".format(new_mod, symbol, new_from_src)
     except SyntaxError:
         pass
+
+    carried_imports, dep_errors = collect_move_dependencies(tree_from, target_node, from_file, to_file, files.get(to_file, ""))
+    if dep_errors:
+        raise ValueError("Cannot @move '{}': it depends on module-level names of {} that would create a circular import: {}".format(symbol, from_file, ", ".join(dep_errors)))
+    if carried_imports:
+        extracted = insert_imports(carried_imports, extracted, files.get(to_file, ""))
 
     next_files = dict(files)
     next_files[from_file] = new_from_src

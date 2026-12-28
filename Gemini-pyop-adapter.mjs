@@ -16,6 +16,7 @@ import {
   ENGINE_VERSION,
   sha256,
   loadPolicy,
+  evaluatePolicy,
   buildUnifiedDiffAndMetrics,
   getJournalFile,
   appendJournalEntry,
@@ -180,6 +181,27 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
     };
   }
 
+  {
+    const policy = loadPolicy(proj.absRoot);
+    const policyRes = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles);
+    if (!policyRes.ok) {
+      return {
+        ok: false,
+        language: 'python',
+        applied: false,
+        rolledBack: true,
+        dryRun,
+        elapsedMs: Date.now() - t0,
+        executedOps: workerRes.executedOps || parsedOps,
+        changedFiles: diffInfo.changedFiles,
+        policyViolations: policyRes.violations,
+        newTypeErrors: [],
+        diff: diffInfo.diff,
+        metrics: diffInfo.metrics,
+        message: `Py-Op blocked by policy: ${policyRes.violations.join('; ')}`,
+      };
+    }
+  }
   {
     const escaped = Object.keys(afterFiles).filter((rel) => {
       const abs = resolve(proj.scanRoot, rel);

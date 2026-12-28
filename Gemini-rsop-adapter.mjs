@@ -412,8 +412,22 @@ export function extractRustSymbols(src) {
     if (parenClose === -1) return null;
 
     // Walk to '{' or ';'
+    // Skip braces nested in the return type / where-clause (const generics: [u8; { N + 1 }], Foo<{ N }>).
     let j = parenClose + 1;
-    while (j < ctoks.length && ctoks[j].text !== '{' && ctoks[j].text !== ';') j++;
+    {
+      let nest = 0;
+      while (j < ctoks.length) {
+        const tx = ctoks[j].text;
+        if (tx === '(' || tx === '[' || tx === '<') nest++;
+        else if ((tx === ')' || tx === ']' || tx === '>') && nest > 0) nest--;
+        else if (nest === 0 && (tx === '{' || tx === ';')) break;
+        else if (nest > 0 && tx === '{') {
+          const close = findMatchingDelim(ctoks, j, '{', '}');
+          if (close !== -1) j = close;
+        }
+        j++;
+      }
+    }
     let endOffset = ctoks[parenClose].end;
     let nextIdx = j + 1;
     if (ctoks[j]?.text === '{') {
@@ -689,13 +703,58 @@ function applyRsRename(files, op) {
         }
       }
     } else {
-      // Top-level symbol rename: replace all code identifier occurrences except field access `.name`
+      // Top-level symbol rename. Only occurrences that resolve to the target item are rewritten:
+      //  - in the defining file: every bare use (rejecting shadowing bindings / fields with the same name),
+      //  - elsewhere: `<module>::name` paths, `use` imports of it and (if imported unaliased) bare uses.
+      const modPath = fileToModulePath(op.file);
+      const modStem = modPath.split('::').pop();
+      const isDefFile = rel === op.file;
+      let imported = false;
+      const handled = new Set();
+      const bareShadow = (i) => {
+        const pv = ctoks[i - 1]?.text;
+        const nx = ctoks[i + 1]?.text;
+        return pv === 'let' || pv === 'mut' || pv === 'ref' || pv === '|' || (nx === ':' && pv !== '::');
+      };
+      if (!isDefFile) {
+        for (let i = 0; i < ctoks.length; i++) {
+          if (ctoks[i].text !== 'use') continue;
+          let e = i;
+          while (e < ctoks.length && ctoks[e].text !== ';') e++;
+          let anchor = -1;
+          for (let k = i + 1; k < e; k++) if (ctoks[k].text === modStem && ctoks[k + 1]?.text === '::') { anchor = k; break; }
+          if (anchor === -1) continue;
+          for (let k = anchor + 2; k < e; k++) {
+            const t2 = ctoks[k];
+            if (t2.type === 'ident' && t2.text === targetShort && ctoks[k - 1]?.text !== '.') {
+              const aliased = ctoks[k + 1]?.text === 'as';
+              edits.push({ start: t2.start, end: t2.end, text: op.newName });
+              handled.add(k);
+              if (!aliased) imported = true;
+            } else if (t2.text === '*' && ctoks[k - 1]?.text === '::') {
+              imported = true;
+            }
+          }
+          for (let k = i; k < e; k++) handled.add(k);
+        }
+      }
       for (let i = 0; i < ctoks.length; i++) {
         const tok = ctoks[i];
-        if (tok.type !== 'ident' || tok.text !== targetShort) continue;
+        if (tok.type !== 'ident' || tok.text !== targetShort || handled.has(i)) continue;
         const prev = ctoks[i - 1];
-        if (prev?.text === '.') continue; // don't rename struct fields/methods with same name
-        edits.push({ start: tok.start, end: tok.end, text: op.newName });
+        if (prev?.text === '.') continue; // struct fields / methods with the same name
+        if (prev?.text === '::') {
+          if (isDefFile ? (ctoks[i - 2]?.text === 'self' || ctoks[i - 2]?.text === 'crate' || ctoks[i - 2]?.text === modStem) : ctoks[i - 2]?.text === modStem) {
+            edits.push({ start: tok.start, end: tok.end, text: op.newName });
+          }
+          continue;
+        }
+        if (isDefFile || imported) {
+          if (bareShadow(i)) {
+            throw new Error(`@rename ${op.symbol}: ${rel}:${tok.line} binds or declares another "${targetShort}" (local variable, parameter or field); refusing an ambiguous rename.`);
+          }
+          edits.push({ start: tok.start, end: tok.end, text: op.newName });
+        }
       }
     }
 
