@@ -120,6 +120,7 @@ function runPyWorker(payload) {
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
     timeout: 30000,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
   });
   if (r.error) throw r.error;
   const out = (r.stdout || '').trim();

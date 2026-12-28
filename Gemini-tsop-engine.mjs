@@ -27,6 +27,7 @@ import {
   existsSync,
   mkdirSync,
   unlinkSync,
+  renameSync,
   watch,
 } from 'node:fs';
 import { join, relative, dirname, resolve, extname, posix } from 'node:path';
@@ -533,25 +534,55 @@ export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineE
   const written = [];
   const created = [];
   const cacheEntry = PROJECT_DISK_CACHE.get(resolve(scanRoot));
-  for (const [rel, nextText] of Object.entries(afterFiles)) {
-    if (beforeFiles[rel] !== nextText) {
+  // Multi-file atomicity: each file is written via temp file + rename (no torn files), and if any write fails
+  // (locked file on Windows, EACCES, ENOSPC...) every file already written is restored byte-for-byte, so the
+  // project is never left half-refactored without a journal entry.
+  const done = []; // { target, original: Buffer|null }
+  const rollbackWrites = () => {
+    for (const { target, original } of done.reverse()) {
+      try {
+        if (original === null) unlinkSync(target);
+        else writeFileSync(target, original);
+      } catch { /* best effort */ }
+    }
+  };
+  try {
+    for (const [rel, nextText] of Object.entries(afterFiles)) {
+      if (beforeFiles[rel] === nextText) continue;
       const target = join(scanRoot, rel);
       const isNew = !(rel in beforeFiles);
       mkdirSync(dirname(target), { recursive: true });
       const eol = lineEndings[rel] || '\n';
       const outText = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
-      writeFileSync(target, outText, 'utf8');
+      let original = null;
+      try { original = readFileSync(target); } catch { original = null; }
+      const tmp = `${target}.tsop-tmp-${process.pid}-${Date.now()}`;
+      try {
+        writeFileSync(tmp, outText, 'utf8');
+        renameSync(tmp, target);
+      } catch (err) {
+        try { unlinkSync(tmp); } catch { /* ignore */ }
+        throw err;
+      }
+      done.push({ target, original });
       written.push(rel);
       if (isNew) created.push(rel);
-      if (cacheEntry) {
-        cacheEntry.files[rel] = nextText;
-        cacheEntry.lineEndings[rel] = eol;
-        try {
-          const st = statSync(target);
-          cacheEntry.fileMeta.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
-        } catch { /* ignore */ }
-        cacheEntry.dirtyRels.delete(rel);
-      }
+    }
+  } catch (err) {
+    rollbackWrites();
+    if (cacheEntry) cacheEntry.needsFullScan = true;
+    throw new Error(`Write failed, all partial changes were restored: ${err?.message || err}`);
+  }
+  if (cacheEntry) {
+    for (const rel of written) {
+      const target = join(scanRoot, rel);
+      cacheEntry.files[rel] = afterFiles[rel];
+      cacheEntry.lineEndings[rel] = lineEndings[rel] || '\n';
+      try {
+        const st = statSync(target);
+        cacheEntry.fileMeta.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+      } catch { /* ignore */ }
+      cacheEntry.dirtyRels.delete(rel);
     }
   }
   return { written, created };
@@ -1206,9 +1237,12 @@ function findFunctionTargets(sf, funcName) {
 // ============================================================================
 // Semantic Edit Operations
 // ============================================================================
+// ECMAScript IdentifierName (Unicode-aware): Hangul / CJK / accented identifiers are legal TypeScript.
+const TS_IDENT_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d]*$/u;
+
 export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {}, session = null) {
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
-  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)) throw new Error(`Invalid identifier: ${newName}`);
+  if (!TS_IDENT_RE.test(newName)) throw new Error(`Invalid identifier: ${newName}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
   const service = s.service;
@@ -1291,9 +1325,9 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
 
   for (const fn of decls) {
     if (fn.parameters.length === 0) {
-      const searchFrom = fn.name ? fn.name.getEnd() : fn.getStart(sf);
-      const openParen = filesMap[relFile].indexOf('(', searchFrom);
-      addEdit(relFile, openParen + 1, openParen + 1, paramDecl);
+      // NodeArray.pos sits right after the "(" token, so comments/type-parameter text cannot mislead us.
+      const at = fn.parameters.pos;
+      addEdit(relFile, at, at, paramDecl);
     } else {
       const last = fn.parameters[fn.parameters.length - 1];
       addEdit(relFile, last.getEnd(), last.getEnd(), `, ${paramDecl}`);
@@ -1301,33 +1335,80 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
   }
 
   if (defaultCallArg && defaultCallArg !== '_') {
-    const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+    const checker = program.getTypeChecker();
     const seenCalls = new Set();
-    for (const sym of refs) {
-      for (const ref of sym.references) {
-        if (ref.isDefinition) continue;
-        const rRel = fromVPath(ref.fileName);
-        if (!(rRel in filesMap)) continue;
-        const rSf = program.getSourceFile(ref.fileName);
-        const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
-        if (!callNode) continue;
-        const callKey = `${rRel}:${callNode.getStart(rSf)}`;
-        if (seenCalls.has(callKey)) continue;
-        seenCalls.add(callKey);
-        const args = callNode.arguments || [];
-        if (!callNode.arguments) {
-          addEdit(rRel, callNode.getEnd(), callNode.getEnd(), `(${defaultCallArg})`);
-        } else if (args.length === 0) {
-          const openP = filesMap[rRel].indexOf('(', callNode.expression.getEnd());
-          addEdit(rRel, openP + 1, openP + 1, defaultCallArg);
-        } else {
-          const lastArg = args[args.length - 1];
-          addEdit(rRel, lastArg.getEnd(), lastArg.getEnd(), `, ${defaultCallArg}`);
+    // The new param is appended after the existing non-rest params, so a call site that
+    // omitted optional/defaulted ones must pad them with `void 0` (immune to a shadowed `undefined`).
+    const implDecl = decls.find((d) => d.body) || decls[0];
+    const oldParamCount = implDecl.parameters.filter((p) => !p.dotDotDotToken).length;
+    // Worklist: the function itself plus any `const g = f` aliases (their call sites are found via g).
+    const symQueue = [{ fileName: vp, pos: nameNode.getStart(sf) }];
+    const seenSyms = new Set([`${vp}:${nameNode.getStart(sf)}`]);
+    while (symQueue.length) {
+      const { fileName, pos } = symQueue.shift();
+      const refs = service.findReferences(fileName, pos) || [];
+      for (const sym of refs) {
+        for (const ref of sym.references) {
+          if (ref.isDefinition) continue;
+          const rRel = fromVPath(ref.fileName);
+          if (!(rRel in filesMap)) continue;
+          const rSf = program.getSourceFile(ref.fileName);
+          const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
+          if (!callNode) {
+            // alias: `const g = f;` -> follow g
+            const idn = deepestNodeAt(rSf, ref.textSpan.start);
+            const vd = idn && idn.parent;
+            if (vd && ts.isVariableDeclaration(vd) && vd.initializer === idn && ts.isIdentifier(vd.name)) {
+              const key = `${ref.fileName}:${vd.name.getStart(rSf)}`;
+              if (!seenSyms.has(key)) {
+                seenSyms.add(key);
+                symQueue.push({ fileName: ref.fileName, pos: vd.name.getStart(rSf) });
+              }
+            }
+            continue;
+          }
+          const callKey = `${rRel}:${callNode.getStart(rSf)}`;
+          if (seenCalls.has(callKey)) continue;
+          seenCalls.add(callKey);
+          const args = callNode.arguments || [];
+          // Effective positional arg count; spreads count only when their tuple length is statically known.
+          let effective = 0;
+          for (const a of args) {
+            if (a.kind !== ts.SyntaxKind.SpreadElement) { effective++; continue; }
+            const t = checker.getTypeAtLocation(a.expression);
+            const tg = t && t.target;
+            if (tg && (tg.objectFlags & ts.ObjectFlags.Tuple) && !tg.hasRestElement && tg.minLength === tg.fixedLength) {
+              effective += tg.fixedLength;
+            } else {
+              const lc = rSf.getLineAndCharacterOfPosition(a.getStart(rSf));
+              throw new Error(`Cannot safely add an argument at ${rRel}:${lc.line + 1}: spread of a non-tuple value hides the argument count. Rewrite the call without spread, then retry.`);
+            }
+          }
+          const pad = Math.max(0, oldParamCount - effective);
+          const fill = pad ? Array(pad).fill('void 0').join(', ') : '';
+          const callText = fill ? `${fill}, ${defaultCallArg}` : defaultCallArg;
+          if (!callNode.arguments) {
+            addEdit(rRel, callNode.getEnd(), callNode.getEnd(), `(${callText})`);
+          } else if (args.length === 0) {
+            const at = callNode.arguments.pos; // right after "(" — never inside a comment
+            addEdit(rRel, at, at, callText);
+          } else {
+            const lastArg = args[args.length - 1];
+            addEdit(rRel, lastArg.getEnd(), lastArg.getEnd(), `, ${callText}`);
+          }
         }
       }
     }
   }
   return applySpans(filesMap, editsByFile);
+}
+
+function deepestNodeAt(sf, pos) {
+  let best = null;
+  (function visit(n) {
+    if (pos >= n.getStart(sf) && pos < n.getEnd()) { best = n; ts.forEachChild(n, visit); }
+  })(sf);
+  return best;
 }
 
 export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = {}, session = null) {
@@ -1994,7 +2075,7 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
       cur = opRename(cur, m[1], m[2], m[3], extraOpts, session);
       executedOps.push({ op: 'rename', file: m[1], from: m[2], to: m[3] });
     } else if (
-      (m = line.match(/^@addparam\s+(\S+)\s+([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(([^)]+)\)(?:\s+call:(.+))?$/))
+      (m = line.match(/^@addparam\s+(\S+)\s+([\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d.]*)\s*\(([^)]+)\)(?:\s+call:(.+))?$/u))
     ) {
       cur = opAddParam(cur, m[1], m[2], m[3].trim(), m[4]?.trim() || '_', extraOpts, session);
       executedOps.push({ op: 'addparam', file: m[1], func: m[2], param: m[3].trim(), call: m[4]?.trim() || '_' });
@@ -2425,18 +2506,18 @@ export function routeEditTask(taskDescription, stats = {}) {
   const mapTokens = stats.mapTokensEst || Math.min(3500, fileCount * 100);
 
   const structuralPatterns = [
-    { re: /\b(rename|이름\s*변경|리네임|개명)\b/, op: '@rename', weight: 3 },
-    { re: /\b(add\s+param|parameter|인자\s*추가|파라미터\s*추가|매개변수\s*추가|시그니처)\b/, op: '@addparam', weight: 3 },
-    { re: /\b(drop\s+param|remove\s+param|인자\s*제거|파라미터\s*삭제|매개변수\s*제거)\b/, op: '@dropparam', weight: 3 },
-    { re: /\b(reorder|swap\s+param|순서\s*변경|인자\s*순서)\b/, op: '@reorderparam', weight: 3 },
-    { re: /\b(move\s+\S+\s+to|move\s+(?:symbol|function|class|interface|type|file|to)|분리|파일\s*이동|모듈\s*분리|extract\s+to)\b/, op: '@move', weight: 3 },
-    { re: /\b(organize\s+imports|unused\s+imports|임포트\s*정리)\b/, op: '@organize', weight: 2 },
-    { re: /\b(across\s+all|project[- ]wide|every\s+call|all\s+references|전체\s*파일|호출부|다중\s*파일)\b/, op: 'multi-file', weight: 2 },
+    { re: /\brename\b|이름\s*변경|리네임|개명/, op: '@rename', weight: 3 },
+    { re: /\b(?:add\s+param|parameter)\b|인자\s*추가|파라미터\s*추가|매개변수\s*추가|시그니처/, op: '@addparam', weight: 3 },
+    { re: /\b(?:drop|remove)\s+param|인자\s*(?:제거|삭제)|파라미터\s*(?:삭제|제거)|매개변수\s*(?:삭제|제거)/, op: '@dropparam', weight: 3 },
+    { re: /\b(?:reorder|swap\s+param)\b|순서\s*변경|인자\s*순서/, op: '@reorderparam', weight: 3 },
+    { re: /\b(?:move\s+\S+\s+to|move\s+(?:symbol|function|class|interface|type|file|to)|extract\s+to)\b|분리|파일\s*이동|모듈\s*분리/, op: '@move', weight: 3 },
+    { re: /\b(?:organize\s+imports|unused\s+imports)\b|임포트\s*정리|import\s*정리/, op: '@organize', weight: 2 },
+    { re: /\b(?:across\s+all|project[- ]wide|every\s+call|all\s+references)\b|전체\s*파일|호출부|다중\s*파일/, op: 'multi-file', weight: 2 },
   ];
 
   const logicPatterns = [
-    { re: /\b(fix\s+bug|edge\s+case|return\s+value|condition|if\s+check|버그\s*수정|로직\s*수정|조건\s*추가|예외\s*처리|알고리즘)\b/, weight: 2 },
-    { re: /\b(inside\s+function|single\s+function|body\s+only|단일\s*함수|내부\s*구현)\b/, weight: 2 },
+    { re: /\b(?:fix\s+bug|edge\s+case|return\s+value|condition|if\s+check)\b|버그\s*수정|로직\s*수정|조건\s*추가|예외\s*처리|알고리즘/, weight: 2 },
+    { re: /\b(?:inside\s+function|single\s+function|body\s+only)\b|단일\s*함수|내부\s*구현/, weight: 2 },
   ];
 
   let structuralScore = 0;

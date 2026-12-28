@@ -10,14 +10,39 @@ import sys
 import tokenize
 
 
-def compute_line_offsets(src):
+def build_line_index(src):
+    lines = src.splitlines(True)
     offsets = [0]
-    for line in src.splitlines(True):
+    for line in lines:
         offsets.append(offsets[-1] + len(line))
+    return lines, offsets
+
+
+def compute_line_offsets(src):
+    _, offsets = build_line_index(src)
     return offsets
 
 
-def pos_to_offset(offsets, lineno, col):
+def ast_byte_col_to_char_col(lines, lineno, byte_col):
+    if lineno < 1 or lineno > len(lines):
+        return byte_col
+    line = lines[lineno - 1]
+    if byte_col is None:
+        return len(line)
+    if line.isascii():
+        return max(0, min(byte_col, len(line)))
+    line_bytes = line.encode("utf-8")
+    clamped = max(0, min(byte_col, len(line_bytes)))
+    return len(line_bytes[:clamped].decode("utf-8"))
+
+
+def ast_pos_to_char_pos(lines, lineno, byte_col):
+    return (lineno, ast_byte_col_to_char_col(lines, lineno, byte_col))
+
+
+def pos_to_offset(offsets, lineno, col, lines=None, is_byte_col=False):
+    if is_byte_col and lines is not None:
+        col = ast_byte_col_to_char_col(lines, lineno, col)
     return offsets[lineno - 1] + col
 
 
@@ -30,14 +55,30 @@ def tokenize_source(src):
 
 
 def apply_edits(src, edits):
-    # edits: list of (start_offset, end_offset, replacement)
-    # Deduplicate identical spans and apply from end to start
+    # edits: list of (start_offset, end_offset, replacement) or (start_offset, end_offset, replacement, expected_old)
+    # Verify exact text match & non-overlapping spans before mutating to prevent silent corruption.
     unique = {}
-    for s, e, rep in edits:
+    for item in edits:
+        if len(item) == 4:
+            s, e, rep, expected = item
+        else:
+            s, e, rep = item
+            expected = None
+        if s < 0 or e < s or e > len(src):
+            raise ValueError("Edit span ({}, {}) out of bounds for length {}".format(s, e, len(src)))
+        if expected is not None and src[s:e] != expected:
+            raise ValueError(
+                "Edit span guard mismatch at ({}, {}): expected {!r}, found {!r}".format(s, e, expected, src[s:e])
+            )
         unique[(s, e)] = rep
-    ordered = sorted(unique.items(), key=lambda kv: (kv[0][0], kv[0][1]), reverse=True)
+    ordered_asc = sorted(unique.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    prev_end = -1
+    for (s, e), _ in ordered_asc:
+        if s < prev_end:
+            raise ValueError("Overlapping edit spans detected near offset {}".format(s))
+        prev_end = e
     out = src
-    for (s, e), rep in ordered:
+    for (s, e), rep in reversed(ordered_asc):
         out = out[:s] + rep + out[e:]
     return out
 
@@ -124,10 +165,16 @@ def find_def_name_token(tokens, def_node, target_name):
     return None
 
 
-def find_attr_token(tokens, attr_node, attr_name):
+def find_attr_token(tokens, attr_node, attr_name, lines=None):
     # Locate the exact NAME token for `.attr_name` at the end of attr_node span
-    s_pos = (attr_node.lineno, attr_node.col_offset)
-    e_pos = (getattr(attr_node, "end_lineno", attr_node.lineno), getattr(attr_node, "end_col_offset", 10**9))
+    if lines is not None:
+        s_pos = ast_pos_to_char_pos(lines, attr_node.lineno, attr_node.col_offset)
+        end_lineno = getattr(attr_node, "end_lineno", attr_node.lineno)
+        end_col = getattr(attr_node, "end_col_offset", None)
+        e_pos = ast_pos_to_char_pos(lines, end_lineno, end_col) if end_col is not None else (end_lineno, 10**9)
+    else:
+        s_pos = (attr_node.lineno, attr_node.col_offset)
+        e_pos = (getattr(attr_node, "end_lineno", attr_node.lineno), getattr(attr_node, "end_col_offset", 10**9))
     candidates = []
     prev_tok = None
     for tok in tokens:
@@ -191,7 +238,7 @@ def op_rename(files, target_file, symbol, new_name):
         for rel, src in files.items():
             tree = ast.parse(src, filename=rel)
             tokens = tokenize_source(src)
-            offsets = compute_line_offsets(src)
+            lines, offsets = build_line_index(src)
             edits = []
 
             if rel == target_file:
@@ -201,13 +248,13 @@ def op_rename(files, target_file, symbol, new_name):
                             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
                                 tok = find_def_name_token(tokens, item, method_name)
                                 if tok:
-                                    edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                                    edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, method_name))
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == method_name:
-                    tok = find_attr_token(tokens, node, method_name)
+                    tok = find_attr_token(tokens, node, method_name, lines=lines)
                     if tok:
-                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, method_name))
 
             if edits:
                 next_files[rel] = apply_edits(src, edits)
@@ -235,7 +282,7 @@ def op_rename(files, target_file, symbol, new_name):
     for rel, src in files.items():
         tree = ast.parse(src, filename=rel)
         tokens = tokenize_source(src)
-        offsets = compute_line_offsets(src)
+        lines, offsets = build_line_index(src)
         edits = []
 
         imported_directly = False
@@ -247,7 +294,7 @@ def op_rename(files, target_file, symbol, new_name):
                     if alias.name == symbol:
                         tok = find_import_name_token(tokens, node, symbol)
                         if tok:
-                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, symbol))
                         if alias.asname is None:
                             imported_directly = True
             elif isinstance(node, ast.Import):
@@ -260,17 +307,23 @@ def op_rename(files, target_file, symbol, new_name):
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == symbol:
                     tok = find_def_name_token(tokens, n, symbol)
                     if tok:
-                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, symbol))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Name) and node.id == symbol:
-                    s = pos_to_offset(offsets, node.lineno, node.col_offset)
-                    edits.append((s, s + len(symbol), new_name))
+                    s = pos_to_offset(offsets, node.lineno, node.col_offset, lines=lines, is_byte_col=True)
+                    end_col = getattr(node, "end_col_offset", None)
+                    end_line = getattr(node, "end_lineno", None)
+                    e = pos_to_offset(offsets, end_line, end_col, lines=lines, is_byte_col=True) if (end_col is not None and end_line is not None) else (s + len(symbol))
+                    edits.append((s, e, new_name, symbol))
         else:
             if imported_directly:
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Name) and node.id == symbol:
-                        s = pos_to_offset(offsets, node.lineno, node.col_offset)
-                        edits.append((s, s + len(symbol), new_name))
+                        s = pos_to_offset(offsets, node.lineno, node.col_offset, lines=lines, is_byte_col=True)
+                        end_col = getattr(node, "end_col_offset", None)
+                        end_line = getattr(node, "end_lineno", None)
+                        e = pos_to_offset(offsets, end_line, end_col, lines=lines, is_byte_col=True) if (end_col is not None and end_line is not None) else (s + len(symbol))
+                        edits.append((s, e, new_name, symbol))
             if module_aliases:
                 for node in ast.walk(tree):
                     if (
@@ -279,9 +332,9 @@ def op_rename(files, target_file, symbol, new_name):
                         and isinstance(node.value, ast.Name)
                         and node.value.id in module_aliases
                     ):
-                        tok = find_attr_token(tokens, node, symbol)
+                        tok = find_attr_token(tokens, node, symbol, lines=lines)
                         if tok:
-                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, symbol))
 
         if edits:
             next_files[rel] = apply_edits(src, edits)
@@ -318,13 +371,20 @@ def find_def_param_close_paren(tokens, func_node):
     return None, has_existing_args
 
 
-def find_call_close_paren(tokens, call_node):
-    s_pos = (call_node.lineno, call_node.col_offset)
-    e_pos = (getattr(call_node, "end_lineno", call_node.lineno), getattr(call_node, "end_col_offset", 10**9))
-    func_end = (
-        getattr(call_node.func, "end_lineno", call_node.lineno),
-        getattr(call_node.func, "end_col_offset", call_node.col_offset),
-    )
+def find_call_close_paren(tokens, call_node, lines=None):
+    if lines is not None:
+        end_lineno = getattr(call_node, "end_lineno", call_node.lineno)
+        end_col = getattr(call_node, "end_col_offset", None)
+        e_pos = ast_pos_to_char_pos(lines, end_lineno, end_col) if end_col is not None else (end_lineno, 10**9)
+        fn_end_line = getattr(call_node.func, "end_lineno", call_node.lineno)
+        fn_end_col = getattr(call_node.func, "end_col_offset", call_node.col_offset)
+        func_end = ast_pos_to_char_pos(lines, fn_end_line, fn_end_col)
+    else:
+        e_pos = (getattr(call_node, "end_lineno", call_node.lineno), getattr(call_node, "end_col_offset", 10**9))
+        func_end = (
+            getattr(call_node.func, "end_lineno", call_node.lineno),
+            getattr(call_node.func, "end_col_offset", call_node.col_offset),
+        )
     depth = 0
     started = False
     for tok in tokens:
@@ -371,7 +431,7 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
     for rel, src in files.items():
         tree = ast.parse(src, filename=rel)
         tokens = tokenize_source(src)
-        offsets = compute_line_offsets(src)
+        lines, offsets = build_line_index(src)
         edits = []
 
         if rel == target_file:
@@ -428,7 +488,7 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                     ):
                         matched = True
                 if matched:
-                    close_tok = find_call_close_paren(tokens, node)
+                    close_tok = find_call_close_paren(tokens, node, lines=lines)
                     if close_tok is not None:
                         has_call_args = (len(node.args) + len(node.keywords)) > 0
                         ins = (", " if has_call_args else "") + call_arg
@@ -545,6 +605,10 @@ def verify_syntax(files):
 
 
 def main():
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     raw = sys.stdin.read()
     req = json.loads(raw)
     cmd = req.get("command")

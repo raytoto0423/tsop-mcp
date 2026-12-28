@@ -2,6 +2,24 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.5] - 2026-12-29
+
+### Fixed
+- Python worker: UTF-8 byte→character offset conversion; Korean/emoji source no longer gets silently corrupted (pre-edit text guard + overlap check; UTF-8 stdio).
+- **Korean routing**: `tsop_route` misclassified every Korean task (e.g. "이름 변경") as search-replace because JS `\b` is ASCII-only; Hangul terms now match.
+- **Unicode identifiers**: `@rename ... -> 합계가격` was rejected ("Invalid identifier") and `@addparam` ignored Hangul function names; both now accept any ECMAScript identifier.
+- **Multi-file write atomicity**: files are written via temp file + rename, and if any write fails every already-written file is restored byte-for-byte (previously a mid-batch failure left a half-applied refactor with no journal entry).
+- **MCP argument validation**: missing/mistyped args now return clear messages (was `paths[0] must be of type string`, `rawText.replace is not a function`); string booleans like `dryRun:"false"` are no longer truthy; numeric strings accepted for `limit`.
+- **JSON-RPC conformance**: unknown tool -> `-32602`; request without method -> `-32600`; handler exceptions -> `-32603` with the real request id (were reported as "Parse error" with id null); `tools/call` sent as a notification no longer gets a reply; unsupported `protocolVersion` negotiates to the latest supported instead of being echoed; stdout is flushed before exit on stdin close.
+- **Strict input contract**: unknown arguments (e.g. `dryrun` instead of `dryRun`) are rejected before anything runs, with a "did you mean" hint, instead of being silently ignored (which could turn a preview into a real write); `null` for any argument (e.g. `strictCheck: null`, which bypassed the strict tsc check) is rejected; enum typos (`mode: "verfy"`) are rejected. `strictCheck` schema no longer claims a fixed default: omitted means the project `.tsoprc.json` policy.
+- **Lite mode**: instructions and tool descriptions no longer point at tools that `TSOP_TOOLSET=lite` does not list, and tools hidden by lite are no longer callable by name (they return `-32602` like unknown tools). This replaces the earlier "every tool still answers by name" behaviour.
+- Added `Claude-v055-bugfix-test.mjs` (`npm run test:bugfix`, 40 checks).
+
+### Improved
+- **MCP schema context cost -43%**: tools/list + instructions ~5,590 → ~3,180 tokens (chars/4 estimate) per turn. All 16 tools, names, required args and enums unchanged; descriptions and param docs shortened, annotation `title` dropped.
+- New `TSOP_TOOLSET=lite` env: exposes 8 core tools (~1,550 tokens, -72%); only the 8 listed tools are callable.
+- Added `Gemini-mcp-schema-bench.mjs` (measure) and `Gemini-mcp-tools-test.mjs` (schema + live call regression).
+
 ## [0.5.4] - 2026-12-28
 
 ### Improved

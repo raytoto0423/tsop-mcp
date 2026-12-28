@@ -3,7 +3,7 @@
   "name": "io.github.raytoto0423/tsop-mcp",
   "title": "TS-Op MCP — Compiler-Backed Semantic Refactoring",
   "description": "Compiler-backed refactoring MCP server (TS/Py/Rust) with atomic rollback & Ed25519 receipts.",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "repository": {
     "url": "https://github.com/raytoto0423/tsop-mcp",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "tsop-mcp",
-      "version": "0.5.4",
+      "version": "0.5.5",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
