@@ -213,16 +213,45 @@ export function containUserPath(absRoot, p, label, allowExternal = false) {
 function addedTextHasAnyKeyword(text) {
   if (!text || !/\bany\b/.test(text)) return false;
   try {
-    const sf = ts.createSourceFile('policy-added.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    // Added diff lines are fragments (e.g. a class member without its class). Try several wrappers and
+    // walk the one with the fewest syntax errors so `private m(x: (any))` is still parsed as a type.
+    const contexts = [text, `class __W {\n${text}\n}`, `interface __W {\n${text}\n}`, `const __o = {\n${text}\n};`, `function __f() {\n${text}\n}`];
+    let best = null;
+    for (const src of contexts) {
+      const sf = ts.createSourceFile('policy-added.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const errs = (sf.parseDiagnostics || []).length;
+      if (!best || errs < best.errs) best = { sf, errs };
+      if (errs === 0) break;
+    }
     let hit = false;
     const walk = (n) => {
       if (hit) return;
       if (n.kind === ts.SyntaxKind.AnyKeyword) { hit = true; return; }
       ts.forEachChild(n, walk);
     };
-    walk(sf);
+    walk(best.sf);
     return hit;
   } catch { return false; }
+}
+
+// Blank out comments, string and template literals (keeps newlines) so text heuristics ignore them.
+function stripCommentsAndStrings(text) {
+  try {
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, text);
+    let out = '';
+    let pos = 0;
+    for (let t = scanner.scan(); t !== ts.SyntaxKind.EndOfFileToken; t = scanner.scan()) {
+      const start = scanner.getTokenPos ? scanner.getTokenPos() : scanner.getTokenStart();
+      const end = scanner.getTextPos ? scanner.getTextPos() : scanner.getTokenEnd();
+      out += text.slice(pos, start);
+      const chunk = text.slice(start, end);
+      if (t === ts.SyntaxKind.SingleLineCommentTrivia || t === ts.SyntaxKind.MultiLineCommentTrivia || t === ts.SyntaxKind.StringLiteral || t === ts.SyntaxKind.NoSubstitutionTemplateLiteral || t === ts.SyntaxKind.TemplateHead || t === ts.SyntaxKind.TemplateMiddle || t === ts.SyntaxKind.TemplateTail) {
+        out += chunk.replace(/[^\n]/g, ' ');
+      } else out += chunk;
+      pos = end;
+    }
+    return out + text.slice(pos);
+  } catch { return text; }
 }
 
 export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') {
@@ -251,11 +280,14 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
     // AST-based detection of `any` type keywords (handles comments, multi-line annotations, tuples, generics).
     const anyAstHit = policy.forbidExplicitAny && addedTextHasAnyKeyword(addedLines.join('\n'));
     if (anyAstHit) violations.push('Policy forbidExplicitAny blocked added code: explicit `any` type keyword found.');
-    for (const line of addedLines) {
+    const strippedLines = stripCommentsAndStrings(addedLines.join('\n')).split('\n');
+    for (let li = 0; li < addedLines.length; li++) {
+      const line = addedLines[li];
+      const code = strippedLines[li] ?? line;
       if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(line)) {
         violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
       }
-      if (policy.forbidExplicitAny && !anyAstHit && /(:\s*any\b|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(line)) {
+      if (policy.forbidExplicitAny && !anyAstHit && /(:\s*\(*\s*any\b|\(\s*any\s*\)|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(code)) {
         violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
       }
     }
@@ -269,10 +301,13 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
 const PROJECT_DISK_CACHE = new Map();
 
 function buildCompilerOptionsFromDisk(absRoot, scanRoot, files, pkgJsonPaths) {
-  const relToScan = relative(scanRoot, absRoot).replace(/\\/g, '/');
+  // The tsconfig closest to the scan root wins (a subDir package's own tsconfig with paths/baseUrl),
+  // falling back to the project root's tsconfig.
+  const cfgDir = existsSync(join(scanRoot, 'tsconfig.json')) ? scanRoot : absRoot;
+  const relToScan = relative(scanRoot, cfgDir).replace(/\\/g, '/');
   const virtRoot = posix.normalize(`${VIRTUAL_ROOT}/${relToScan}`).replace(/\/$/, '') || VIRTUAL_ROOT;
   let compilerOptions = {};
-  const tsconfigPath = join(absRoot, 'tsconfig.json');
+  const tsconfigPath = join(cfgDir, 'tsconfig.json');
   let tsconfigSig = '';
   if (existsSync(tsconfigPath)) {
     try {
@@ -361,6 +396,10 @@ function attachDiskWatcher(entry) {
       const ext = extname(base);
       if (TS_EXTS.has(ext) && !base.endsWith('.d.ts')) {
         entry.dirtyRels.add(norm);
+      } else if (_eventType === 'rename') {
+        // A directory (or any non-source entry) was created/removed/renamed: the files beneath it never get
+        // their own events, so the per-file dirty set cannot describe the change -> rescan.
+        entry.needsFullScan = true;
       }
     });
     w.on('error', () => {
@@ -1418,6 +1457,18 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
   const vp = toVPath(relFile);
   const program = service.getProgram();
   const sf = program.getSourceFile(vp);
+  if (symbolName.includes('.')) {
+    const [topName, memberName] = symbolName.split('.');
+    for (const st of sf.statements) {
+      if (ts.isClassDeclaration(st) && st.name?.text === topName) {
+        const sameName = st.members.filter((m) => m.name && getMemberNameText(m.name, sf) === memberName && !ts.isConstructorDeclaration(m));
+        const isStat = (m) => (ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static) !== 0;
+        if (sameName.some(isStat) && sameName.some((m) => !isStat(m))) {
+          throw new Error(`${symbolName} is ambiguous: ${topName} declares both a static and an instance member named "${memberName}". Rename one first; refusing to guess which belongs to which.`);
+        }
+      }
+    }
+  }
   const idNode = findDeclIdentifier(sf, symbolName);
   if (!idNode) throw new Error(`Symbol not found: ${symbolName} in ${relFile}`);
 
@@ -1488,6 +1539,8 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
         ts.forEachChild(x, find);
       }
     })(rsf);
+    // `import { x as localX }`: the renamed site is only the exported property name, it binds nothing locally.
+    if (node.parent && ts.isImportSpecifier(node.parent) && node.parent.propertyName === node) continue;
     for (const sym of checker.getSymbolsInScope(node, flags)) {
       if (sym.getName() !== newName || sym === oldSym) continue;
       const decls = sym.declarations || [];
@@ -1534,7 +1587,7 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
     const container = par && par.parent;
     const isMember = par && par.name === idNode && container && (ts.isClassDeclaration(container) || ts.isClassExpression(container) || ts.isInterfaceDeclaration(container)) && !ts.isConstructorDeclaration(par);
     if (isMember) {
-      const memberNameOf = (m) => (m.name && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isPrivateIdentifier(m.name)) ? m.name.text : null);
+      const memberNameOf = (m) => (m.name && (ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isPrivateIdentifier(m.name) || ts.isNoSubstitutionTemplateLiteral(m.name)) ? m.name.text : (m.name && ts.isComputedPropertyName(m.name) && ts.isStringLiteralLike(m.name.expression) ? m.name.expression.text : null));
       const symOf = (d) => (d.name ? checker.getSymbolAtLocation(d.name) : null);
       const ancestors = (d, seen = new Set()) => {
         const sym = symOf(d);
@@ -1977,6 +2030,7 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
           if (!d) return false;
           // Ambient / lib globals (`var name` from lib.dom, `declare var x`) can be mutated from anywhere (globalThis).
           if (d.getSourceFile().isDeclarationFile) return false;
+          if ((d.flags & ts.NodeFlags.Ambient) || (ts.isVariableDeclaration(d) && d.parent.parent && ts.isVariableStatement(d.parent.parent) && d.parent.parent.modifiers?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword))) return false;
           if (ts.isVariableDeclaration(d) && (d.parent.flags & ts.NodeFlags.Const)) return true;
           if (ts.isParameter(d) || ts.isVariableDeclaration(d)) {
             // local let/var/param: stable only when nothing in this file ever assigns to that name
@@ -2247,7 +2301,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   if (!/\.(?:[cm]?ts|tsx)$/i.test(toRel) || /\.d\.[cm]?ts$/i.test(toRel)) {
     throw new Error(`@move destination "${toRel}" must be a TypeScript source file (.ts/.tsx/.mts/.cts, not .d.ts).`);
   }
-  if (toRel.split('/').some((seg) => seg === '..' || seg === '.git' || seg === '.tsop' || seg === 'node_modules')) {
+  if (toRel.split('/').some((seg) => { const l = seg.toLowerCase().replace(/[. ]+$/, ''); return seg === '..' || l === '.git' || l === '.tsop' || l === 'node_modules'; })) {
     throw new Error(`@move destination "${toRel}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
   }
   const fromSrc = filesMap[fromRel];
@@ -2302,6 +2356,8 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   const movedRefs = collectReferencedIdentifiers(movedStmts, fromSf);
   movedRefs.delete(symbolName);
   const movedFreeNames = collectFreeIdentifierNames(movedStmts);
+  // Only free (non-shadowed) references need imports/exports; a local `secret` inside the moved code is not the module-level one.
+  for (const r of [...movedRefs]) if (!movedFreeNames.has(r)) movedRefs.delete(r);
 
   // Map imported names in fromRel -> { spec, isTypeOnly, kind: 'named'|'default'|'ns', importedName, localName }
   const fromImports = new Map();
@@ -2484,7 +2540,32 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   }
   // Circular-import guard: the destination would import helpers from the origin while the origin imports the moved symbol back.
   // If either side touches the other at module-evaluation time (outside any function body) the cycle crashes (TDZ / undefined).
-  if (helpersToExportInFrom.size && fromStillUsesMoved) {
+  let cycleReach = fromStillUsesMoved;
+  if (helpersToExportInFrom.size && !cycleReach) {
+    // Indirect cycle: origin -> ... -> (importer of the moved symbol, now importing the destination) -> destination -> origin.
+    const edges = new Map();
+    for (const rel of Object.keys(filesMap)) {
+      const targets = new Set();
+      let specs = [];
+      try { specs = ts.preProcessFile(filesMap[rel], true, true).importedFiles.map((f) => f.fileName); } catch { /* ignore */ }
+      for (const spec of specs) {
+        const vp = resolveAnySpecVPath(toVPath(rel), spec, vfsLookup, extraOpts);
+        if (vp) targets.add(fromVPath(vp));
+      }
+      if (targets.has(fromRel)) targets.add(toRel);
+      edges.set(rel, targets);
+    }
+    const seen = new Set([fromRel]);
+    const queue = [fromRel];
+    while (queue.length && !cycleReach) {
+      const cur = queue.shift();
+      for (const nx of edges.get(cur) || []) {
+        if (nx === toRel) { cycleReach = true; break; }
+        if (!seen.has(nx)) { seen.add(nx); queue.push(nx); }
+      }
+    }
+  }
+  if (helpersToExportInFrom.size && cycleReach) {
     const evalTimeRefs = (nodes, names) => {
       const hit = new Set();
       const visit = (n) => {
@@ -2580,6 +2661,30 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
         if (resolved !== fromVp) continue;
 
         const nb = st.importClause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) {
+          // `import * as A from './from'`: A.<symbol> / "<symbol>" in A / spread / passing A around would silently change after the move.
+          const local = nb.name.text;
+          let unsafe = false;
+          const scan = (n) => {
+            if (unsafe) return;
+            if (n === nb.name) return;
+            if (ts.isIdentifier(n) && n.text === local) {
+              const par = n.parent;
+              const okUse =
+                (par && ts.isPropertyAccessExpression(par) && par.expression === n && par.name.text !== symbolName) ||
+                (par && ts.isQualifiedName(par) && par.left === n && par.right.text !== symbolName) ||
+                (par && ts.isElementAccessExpression(par) && par.expression === n && ts.isStringLiteralLike(par.argumentExpression) && par.argumentExpression.text !== symbolName) ||
+                (par && ts.isTypeQueryNode(par) && false);
+              if (!okUse) unsafe = true;
+            }
+            ts.forEachChild(n, scan);
+          };
+          for (const other of sf.statements) if (other !== st) scan(other);
+          if (unsafe) {
+            throw new Error(`@move cannot safely move ${symbolName}: ${rel} namespace-imports ${fromRel} (\`import * as ${local}\`) and uses it in a way that may observe ${symbolName}. Rewrite those uses as named imports first.`);
+          }
+          continue;
+        }
         if (!nb || !ts.isNamedImports(nb)) continue;
         const matched = [];
         const kept = [];
@@ -2634,7 +2739,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
             if (!o.exportClause) return true;
             return ts.isNamedExports(o.exportClause) && o.exportClause.elements.some((el) => (el.propertyName ? el.propertyName.text : el.name.text) === symbolName && el.name.text === symbolName);
           });
-          if (!alreadyExposed) {
+          if (!alreadyExposed && rel !== toRel) {
             const expKind = isTypeOnlyMoved ? 'export type' : 'export';
             addEdit(rel, st.getEnd(), st.getEnd(), `\n${expKind} { ${symbolName} } from '${newSpec}';`);
           }
@@ -2716,6 +2821,17 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
   const [topName, memberName] = symbolName.split('.');
   let start = -1;
   let end = -1;
+  if (!memberName) {
+    // Declaration merging (type + const, interface + interface, class + namespace, ...): replacing only the first
+    // declaration would silently duplicate or drop the others.
+    const declaring = sf.statements.filter((st) => {
+      if (ts.isVariableStatement(st)) return st.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === topName);
+      return (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st)) && st.name?.text === topName;
+    });
+    if (declaring.length > 1 && !declaring.every((st) => ts.isFunctionDeclaration(st))) {
+      throw new Error(`@replace cannot safely replace ${topName}: ${declaring.length} merged declarations share this name in ${relFile} (e.g. type + const, interface + interface). Replace the whole group by editing each declaration separately.`);
+    }
+  }
   for (const st of sf.statements) {
     if (!memberName && ts.isFunctionDeclaration(st) && st.name?.text === topName && st.body) {
       start = st.getStart(sf);
@@ -2726,6 +2842,13 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
         start = st.getStart(sf);
         end = st.getEnd();
         break;
+      }
+      {
+        const sameNm = st.members.filter((x) => x.name && !ts.isConstructorDeclaration(x) && getMemberNameText(x.name, sf) === memberName);
+        const isStat = (x) => (ts.getCombinedModifierFlags(x) & ts.ModifierFlags.Static) !== 0;
+        if (sameNm.some(isStat) && sameNm.some((x) => !isStat(x))) {
+          throw new Error(`@replace cannot safely replace ${symbolName}: ${topName} declares both a static and an instance member named "${memberName}" (ambiguous). Rename one first.`);
+        }
       }
       for (const m of st.members) {
         if (memberName === 'constructor' && ts.isConstructorDeclaration(m)) {
@@ -2805,7 +2928,7 @@ function parseAddParamLine(line) {
       // Regex literal (after `=`, `(`, `,`, `:` or `?`): skip it, including character classes.
       let b = k - 1;
       while (b >= 0 && /\s/.test(line[b])) b--;
-      if (b >= 0 && /[=(,:?!&|]/.test(line[b])) {
+      if (b >= 0 && /[=(,:?!&|>+\-*%<~;{[]/.test(line[b])) {
         let j = k + 1, inClass = false, closed = false;
         for (; j < line.length; j++) {
           const d = line[j];
@@ -3401,6 +3524,29 @@ export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
   const { afterFiles, executedOps } = applyTsOpsInMemory(project.files, opsText, project.compilerOptions, session);
   const tApply = Date.now();
 
+  // Never let a newly created file silently overwrite something already on disk that the project
+  // loader skipped (dist/, build/, ignored dirs) or that differs only by case on a case-insensitive FS.
+  for (const rel of Object.keys(afterFiles)) {
+    if (rel in project.files) continue;
+    let full;
+    try { full = join(project.scanRoot, rel); } catch { continue; }
+    if (existsSync(full)) {
+      session.sync(project.files);
+      return {
+        ok: false,
+        applied: false,
+        rolledBack: true,
+        dryRun,
+        elapsedMs: Date.now() - t0,
+        executedOps,
+        changedFiles: [],
+        policyViolations: [],
+        newTypeErrors: [],
+        message: `Refusing to create ${rel}: a file already exists at that path on disk (not part of the loaded project, e.g. an ignored directory). Choose a different destination.`,
+      };
+    }
+  }
+
   const delta = computeDiagnosticDelta(project.files, afterFiles, project.compilerOptions, session);
   const tCheck = Date.now();
 
@@ -3852,11 +3998,20 @@ export function generateReceipt(rootDir, opts = {}) {
     createdFiles: [...(target.createdFiles || [])].sort(),
     beforeHashes,
     afterHashes: target.afterHashes || {},
-    compilerCheck: {
-      baselineErrors: target.baselineErrors ?? 0,
-      newTypeErrors: target.newTypeErrorCount ?? 0,
-      passed: (target.newTypeErrorCount ?? 0) === 0,
-    },
+    compilerCheck: (() => {
+      // A transaction whose compiler check was skipped (strictCheck:false) or never measured
+      // must not be recorded as a passed check.
+      const skipped = target.compilerSkipped === true || target.strictCheck === false && !Number.isFinite(target.newTypeErrorCount);
+      const measured = Number.isFinite(target.newTypeErrorCount);
+      const n = measured ? target.newTypeErrorCount : 0;
+      const cc = {
+        baselineErrors: target.baselineErrors ?? 0,
+        newTypeErrors: n,
+        passed: !skipped && n === 0 && (measured || target.strictCheck !== false),
+      };
+      if (skipped || (target.strictCheck === false && target.language && target.language !== 'typescript')) { cc.skipped = true; cc.passed = false; }
+      return cc;
+    })(),
     policyCheck: {
       passed: true,
     },
@@ -4195,7 +4350,13 @@ export function verifyReceipt(rootDir, opts = {}) {
   const hashOk = drifts.length === 0;
   const tcOk = !typecheckResult || typecheckResult.ok;
   // A receipt that itself records a failed compiler check (newTypeErrors > 0) is never VERIFIED.
-  const recordedFail = receipt.compilerCheck && receipt.compilerCheck.passed === false;
+  const cc = receipt.compilerCheck;
+  const recordedFail =
+    !cc || typeof cc !== 'object' ||
+    cc.passed !== true ||
+    !(Number(cc.newTypeErrors) === 0) ||
+    (receipt.policyCheck && receipt.policyCheck.passed === false) ||
+    !receipt.policyCheck;
   const ok = hashOk && tcOk && !recordedFail;
   const status = !hashOk ? 'DRIFT_DETECTED' : !tcOk ? 'TYPECHECK_FAILED' : recordedFail ? 'COMPILER_CHECK_FAILED' : 'VERIFIED';
 

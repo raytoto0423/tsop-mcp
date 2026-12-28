@@ -286,7 +286,7 @@ export class OpProtocolRegistry {
     let inBlock = false;
     for (const raw of lines) {
       const t = raw.trim();
-      if (inBlock) { cur.lines.push(raw); if (t.startsWith('>>>')) inBlock = false; continue; }
+      if (inBlock) { cur.lines.push(raw); if (t === '>>>') inBlock = false; continue; }
       if (t.startsWith('@')) {
         cur = { lines: [raw], lang: this.inferLanguageFromOps(t) };
         if (!cur.lang && /^@organize\b/.test(t)) cur.lang = 'typescript';
@@ -314,10 +314,17 @@ export class OpProtocolRegistry {
   planPolyglot(rootDir, opsText, opts = {}) {
     const rl = this._resolveOpsLanguage(opsText, opts);
     if (rl.mixed) {
-      const results = rl.mixed.map((c) => {
-        const a = this.getAdapter(c.lang);
-        if (!a) throw new Error(`Unknown Op-Protocol language adapter: "${c.lang}"`);
-        return { language: c.lang, ...a.plan(rootDir, c.lines.join('\n'), opts) };
+      // Plans are read-only, so chained ops of one language must be planned together (later ops see earlier ones);
+      // different languages touch different files and stay independent.
+      const byLang = new Map();
+      for (const c of rl.mixed) {
+        if (!byLang.has(c.lang)) byLang.set(c.lang, []);
+        byLang.get(c.lang).push(...c.lines);
+      }
+      const results = [...byLang.entries()].map(([lang, lines]) => {
+        const a = this.getAdapter(lang);
+        if (!a) throw new Error(`Unknown Op-Protocol language adapter: "${lang}"`);
+        return { language: lang, ...a.plan(rootDir, lines.join('\n'), opts) };
       });
       return { ok: results.every((r) => r.ok), language: 'mixed', results, elapsedMs: results.reduce((n, r) => n + (r.elapsedMs || 0), 0) };
     }
@@ -372,8 +379,19 @@ export class OpProtocolRegistry {
     if (opts.writeReceipt || opts.sign) {
       out.receipts = done.map((d) => {
         const rec = generateReceipt(rootDir, { txId: d.txId, writeFile: true, sign: !!opts.sign, privateKeyPath: opts.privateKeyPath, privateKeyPem: opts.privateKeyPem });
-        return { txId: d.txId, ok: !!rec.ok, receiptPath: rec.savedPath || null, signed: !!rec.signed };
+        return { txId: d.txId, ok: !!rec.ok, receiptPath: rec.savedPath || null, signed: !!rec.signed, ...(rec.ok ? {} : { error: rec.error }) };
       });
+      if (out.receipts.some((r) => !r.ok || (opts.sign && !r.signed))) {
+        const rolledBack = [];
+        for (const d of [...done].reverse()) {
+          try { rolledBack.push({ txId: d.txId, ok: !!undoTransactionOnDisk(rootDir, { txId: d.txId }).ok }); }
+          catch (e) { rolledBack.push({ txId: d.txId, ok: false, error: e?.message }); }
+        }
+        out.ok = false;
+        out.rolledBack = rolledBack;
+        out.receiptError = out.receipts.find((r) => r.error)?.error || 'receipt signing failed';
+        out.message = `Receipt ${opts.sign ? 'signing' : 'writing'} failed (${out.receiptError}); transactions rolled back.`;
+      }
     }
     return out;
   }
@@ -402,6 +420,17 @@ export class OpProtocolRegistry {
       res.receiptPath = rec.savedPath || null;
       res.receiptSigned = !!rec.signed;
       if (!rec.ok) res.receiptError = rec.error;
+      if (!rec.ok || (opts.sign && !rec.signed)) {
+        // The caller asked for a (signed) receipt; delivering unsigned changes as "ok" would mislead CI/audit users.
+        if (!res.receiptError) res.receiptError = 'receipt signing failed';
+        let rolled = false;
+        if (!opts.dryRun) {
+          try { rolled = !!undoTransactionOnDisk(rootDir, { txId: res.txId }).ok; } catch { rolled = false; }
+        }
+        res.ok = false;
+        res.rolledBack = rolled;
+        res.message = `Receipt ${opts.sign ? 'signing' : 'writing'} failed (${res.receiptError}); ${rolled ? 'transaction rolled back' : 'transaction could NOT be rolled back automatically - run undo with txId ' + res.txId}.`;
+      }
     }
     return res;
   }
@@ -582,7 +611,8 @@ export function auditGitPr(rootDir, opts = {}) {
       r.status === 'UNDONE' ||
       r.status === 'INVALID' ||
       r.status === 'INVALID_JSON' ||
-      r.status === 'TYPECHECK_FAILED';
+      r.status === 'TYPECHECK_FAILED' ||
+      r.status === 'COMPILER_CHECK_FAILED';
 
     for (const rel of parsed.changedFiles || []) {
       const repoRel = normalizeRel(`${prefix}${rel}`);
@@ -657,7 +687,7 @@ export function auditGitPr(rootDir, opts = {}) {
   const coveragePct =
     codeFiles.length === 0 ? 100 : Number(((compliantCount / codeFiles.length) * 100).toFixed(1));
   const revokedOrBadReceipts = (batch.results || []).filter(
-    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID'
+    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID' || r.status === 'COMPILER_CHECK_FAILED'
   );
 
   let trustInfo = { keys: [] };

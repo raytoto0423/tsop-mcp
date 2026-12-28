@@ -257,7 +257,7 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
       const target = join(proj.scanRoot, rel);
       if (!norm.endsWith('.py')) bad.push(`${rel} (not a .py file)`);
       else if (segs.some((s) => s.startsWith('.') && s !== '.' && s !== '..')) bad.push(`${rel} (hidden or tool directory)`);
-      else if (segs.includes('node_modules')) bad.push(`${rel} (node_modules)`);
+      else if (segs.some((s) => ['node_modules', 'target', '__pycache__'].includes(s.toLowerCase()))) bad.push(`${rel} (node_modules or build directory)`);
       else if (existsSync(target)) bad.push(`${rel} (already exists on disk and is not a tracked Python source file)`);
     }
     if (bad.length) {

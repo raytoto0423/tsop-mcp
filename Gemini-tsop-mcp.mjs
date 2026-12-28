@@ -364,7 +364,7 @@ function handleToolCall(name, rawArgs = {}) {
             continue;
           }
           if (c === '"' || c === "'" || c === '`') q = c;
-          else if (c === '/' && str[i + 1] !== '/' && str[i + 1] !== '*' && /(^|[=(,:?&|!;{\[]\s*)$/.test(str.slice(0, i)) ) {
+          else if (c === '/' && str[i + 1] !== '/' && str[i + 1] !== '*' && /(^|[=(,:?&|!;{\[>+\-*%<~]\s*)$/.test(str.slice(0, i)) ) {
             // Regex literal: skip to its closing unescaped "/" (character classes may contain "/").
             let j = i + 1;
             let cls = false;
@@ -391,8 +391,18 @@ function handleToolCall(name, rawArgs = {}) {
         }
       }
       const stripLiterals = (str) => str.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
-      if (typeof args.paramDecl === 'string' && /(^|[\s)])call:/.test(stripLiterals(args.paramDecl))) {
-        throw new Error('Invalid argument "paramDecl": must not contain "call:" (use callArg).');
+      if (typeof args.paramDecl === 'string') {
+        // `call:` is a DSL separator only at bracket depth 0; `{ call: boolean }` / `(call: number) => x` are plain TS.
+        const flat = stripLiterals(args.paramDecl);
+        let depth = 0;
+        for (let i = 0; i < flat.length; i++) {
+          const c = flat[i];
+          if ('([{'.includes(c)) depth++;
+          else if (')]}'.includes(c)) depth--;
+          else if (depth === 0 && flat.startsWith('call:', i) && (i === 0 || /[\s)]/.test(flat[i - 1]))) {
+            throw new Error('Invalid argument "paramDecl": must not contain "call:" (use callArg).');
+          }
+        }
       }
       for (const k of ['file', 'fromFile', 'toFile', 'oldName', 'newName', 'funcName', 'paramName', 'symbol']) {
         const v = args[k];

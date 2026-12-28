@@ -95,6 +95,30 @@ function expandInlineNewlines(text) {
       }
       if (c === '\n') lineStart = true;
       else if (c !== ' ' && c !== '\t') lineStart = false;
+      if (c === '/' && text[i + 1] !== '/' && text[i + 1] !== '*') {
+        // Regex literal after an operator/open bracket (e.g. `= /'/`): its quotes must not open a string.
+        let b = out.length - 1;
+        while (b >= 0 && /[ \t]/.test(out[b])) b--;
+        if (b >= 0 && /[=(,:?!&|>+\-*%<~;{[]/.test(out[b])) {
+          let j = i + 1, inClass = false, closed = false;
+          for (; j < text.length; j++) {
+            const d = text[j];
+            if (d === '\\' && text[j + 1] === 'n') break; // literal \n separator ends the op line
+            if (d === '\n') break;
+            if (d === '\\') { j++; continue; }
+            if (inClass) { if (d === ']') inClass = false; continue; }
+            if (d === '[') inClass = true;
+            else if (d === '/') { closed = true; break; }
+          }
+          if (closed) {
+            let k = j;
+            while (/[a-z]/i.test(text[k + 1] || '')) k++;
+            out += text.slice(i, k + 1);
+            i = k;
+            continue;
+          }
+        }
+      }
       if ((c === '"' || c === "'" || c === '`') && !ignore.has(i) && !(c === "'" && i > 0 && /[A-Za-z0-9]/.test(text[i - 1]))) {
         q = c;
         qStart = i;
@@ -518,7 +542,7 @@ async function runCli() {
                 language: flags.lang || 'auto',
                 subDir: flags.sub,
                 dryRun: !!flags['dry-run'],
-                strictCheck: flags['no-strict'] ? false : true,
+                strictCheck: flags['no-strict'] ? false : undefined,
                 sign: !!flags.sign,
                 writeReceipt: !!flags['write-receipt'] || !!flags.sign,
               });
