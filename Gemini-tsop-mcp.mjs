@@ -45,17 +45,38 @@ const SERVER_INFO = {
   version: PKG_VERSION,
 };
 
+const SERVER_INSTRUCTIONS = [
+  'tsop-mcp is a 100% local, compiler-backed semantic refactoring server (TypeScript via tsc, Python via ast/compile, Rust via rustc/cargo) with zero telemetry and atomic rollback.',
+  'Recommended workflow and tool boundaries:',
+  '1. Route first (TypeScript): call tsop_route to verify whether a task is structural ("tsop") or pure single-function logic ("search-replace").',
+  '2. Map before editing: use tsop_map for TypeScript-only repos, tsop_py_map for Python-only repos, or tsop_poly_map for mixed TS/Python/Rust monorepos.',
+  '3. Inspect & preview: use tsop_inspect for one symbol declaration + all references, and tsop_plan for read-only blast-radius and tsc error-delta simulation.',
+  '4. Apply edits without overlap:',
+  '   - Single TypeScript op (typed args, no DSL): use tsop_rename, tsop_signature, or tsop_move.',
+  '   - Multi-op atomic TypeScript batch (2+ ops), @organize, or @replace: use tsop_apply.',
+  '   - Python-only repo edits: use tsop_py_apply.',
+  '   - Rust or mixed-language monorepo edits (or one-shot Ed25519 receipt signing): use tsop_poly_apply.',
+  '5. Verify, audit & undo: use tsop_verify for Ed25519 keygen and receipt generation/verification; use tsop_audit for Git PR diff coverage compliance against org trust stores; use tsop_undo to roll back; use tsop_history for transaction telemetry.',
+].join('\n');
+
 const TOOLS = [
   {
     name: 'tsop_route',
     description:
-      'Classify a TypeScript coding task as "tsop" (multi-file structural refactor), "hybrid", or "search-replace" (pure single-function logic) with transparent token-cost comparison. Call first to avoid unnecessary symbol-map input overhead.',
+      'Classify a TypeScript coding task as "tsop" (multi-file structural refactor), "hybrid", or "search-replace" (single-function logic edit) with estimated token-cost comparison. Call first before tsop_map or tsop_apply to avoid unnecessary input overhead on pure logic edits. Do NOT use to preview diffs or simulate compiler errors (use tsop_plan instead). Returns JSON with mode, rationale, suggested ops, and optional repo token stats.',
+    annotations: {
+      title: 'Route TypeScript Refactor Task',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        task: { type: 'string', description: 'Natural-language description of the planned edit.' },
-        projectDir: { type: 'string', description: 'Optional path to measure actual file count & symbol map size.' },
-        subDir: { type: 'string', description: 'Optional subdirectory (e.g. "src").' },
+        task: { type: 'string', description: 'Natural-language description of the planned TypeScript edit.' },
+        projectDir: { type: 'string', description: 'Optional path to the TypeScript project root to measure actual file count and symbol map token size.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir (e.g. "src").' },
       },
       required: ['task'],
     },
@@ -63,12 +84,19 @@ const TOOLS = [
   {
     name: 'tsop_map',
     description:
-      'Generate an ultra-compact semantic symbol map of a TypeScript repository (~6% of full source size). Use instead of reading all files when planning structural changes.',
+      'Generate an ultra-compact semantic symbol map (~6% of source tokens) for a TypeScript-only repository. Use instead of reading every .ts file when planning structural refactors. Do NOT use for Python-only repos (use tsop_py_map) or mixed TS/Python/Rust monorepos (use tsop_poly_map). Returns JSON with fileCount, sourceTokensEst, mapTokensEst, compressionRatio, and symbolMap text.',
+    annotations: {
+      title: 'Map TypeScript Symbols',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory (e.g. "src" or "source").' },
+        projectDir: { type: 'string', description: 'Absolute or relative path to the TypeScript project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory to scope scanning (e.g. "src" or "packages/core").' },
       },
       required: ['projectDir'],
     },
@@ -76,37 +104,74 @@ const TOOLS = [
   {
     name: 'tsop_inspect',
     description:
-      'Surgically inspect a symbol (top-level, Class.member, Interface.prop, Type.prop, or Enum.member): returns its exact declaration source and all project-wide references via cached ts.LanguageService.',
+      'Inspect a single TypeScript symbol (top-level declaration, Class.member, Interface.prop, Type.prop, or Enum.member) via cached ts.LanguageService. Use after tsop_map when you need exact source code and every cross-file reference for one symbol. Do NOT use for whole-repo overviews (use tsop_map). Returns JSON with declaration source, file locations, and all project-wide references.',
+    annotations: {
+      title: 'Inspect TypeScript Symbol & References',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
-        file: { type: 'string', description: 'Relative file path inside projectDir/subDir.' },
-        symbol: { type: 'string', description: 'Symbol name (e.g. "TimeoutError", "Options.retry", "Client.send").' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        file: { type: 'string', description: 'Relative file path inside projectDir/subDir declaring the symbol.' },
+        symbol: { type: 'string', description: 'Symbol name or dotted member (e.g. "TimeoutError", "Options.retry", "Client.send").' },
       },
       required: ['projectDir', 'file', 'symbol'],
     },
   },
   {
-    name: 'tsop_apply',
+    name: 'tsop_plan',
     description:
-      'Execute a batch of TS-Op semantic commands atomically with persistent incremental tsc check, policy guardrails (.tsoprc.json), transaction journal, and auto-rollback. Supported commands:\n' +
-      '  @rename <file> <Symbol|Class.m|Interface.p|Type.p|Enum.m> -> <NewName>\n' +
-      '  @addparam <file> <Func|Class.method|Class.constructor> (<param>: <Type>) [call:<argExpr>]\n' +
-      '  @dropparam <file> <Func|Class.method|Class.constructor> <paramName>\n' +
-      '  @reorderparam <file> <Func|Class.method|Class.constructor> <p1,p2,...>\n' +
-      '  @move <fromFile> <Symbol> -> <toFile>\n' +
-      '  @organize <file|*>\n' +
-      '  @replace <file> <Symbol|Class.member>\\n<<<\\n<valid TS code>\\n>>>',
+      'Read-only dry-run simulator for TypeScript TS-Op commands: computes blast radius (affected files and hunk counts), risk level (LOW/MEDIUM/HIGH/BLOCKED), .tsoprc.json policy pre-check, tsc error delta, and estimated output token savings without modifying disk. Call before tsop_apply for multi-file refactors. Do NOT use for task classification (use tsop_route) or writing changes (use tsop_apply). Returns JSON plan report with canApply boolean.',
+    annotations: {
+      title: 'Preview TypeScript Refactor Plan',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        ops: { type: 'string', description: 'Newline-separated TS-Op commands (e.g. "@rename src/price.ts price -> totalPrice").' },
+        strictCheck: { type: 'boolean', default: true, description: 'Mark plan BLOCKED if any new tsc diagnostic error is introduced (default: true).' },
+      },
+      required: ['projectDir', 'ops'],
+    },
+  },
+  {
+    name: 'tsop_apply',
+    description:
+      'Execute an atomic batch of 2+ TypeScript TS-Op commands—or @organize / @replace—with incremental tsc verification, .tsoprc.json policy guardrails, journal logging, and automatic rollback on any regression. Prefer single-op shortcuts (tsop_rename, tsop_signature, tsop_move) when running just one TypeScript rename, signature edit, or symbol move with typed arguments. Do NOT use for Python or Rust (use tsop_py_apply or tsop_poly_apply). Supported TS-Op commands:\n' +
+      '  @rename FILE SYMBOL -> NEW_NAME\n' +
+      '  @addparam FILE TARGET (param: Type) [call:ARG_EXPR]\n' +
+      '  @dropparam FILE TARGET PARAM_NAME\n' +
+      '  @reorderparam FILE TARGET p1,p2,...\n' +
+      '  @move FROM_FILE SYMBOL -> TO_FILE\n' +
+      '  @organize FILE_OR_STAR\n' +
+      '  @replace FILE SYMBOL\\n<<<\\nVALID_TS_CODE\\n>>>\n' +
+      'Returns JSON with ok, txId, changedFiles, newTypeErrors, rolledBack, and token savings.',
+    annotations: {
+      title: 'Apply Atomic TypeScript Refactor Batch',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
         ops: { type: 'string', description: 'One or more TS-Op commands separated by newlines.' },
-        dryRun: { type: 'boolean', description: 'Preview diff, tsc check, and token savings without modifying disk.' },
-        strictCheck: { type: 'boolean', description: 'Abort and roll back on any new tsc error (default: true).' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, preview diffs and tsc verification without mutating files on disk.' },
+        strictCheck: { type: 'boolean', default: true, description: 'If true (default), abort and roll back automatically on any new tsc diagnostic error.' },
       },
       required: ['projectDir', 'ops'],
     },
@@ -114,17 +179,24 @@ const TOOLS = [
   {
     name: 'tsop_rename',
     description:
-      'Safely rename any symbol (function, class, interface, type, enum, variable, Class.member, Interface.prop, Type.prop, Enum.member) across the entire project with atomic tsc verification.',
+      'Single-operation TypeScript shortcut with typed arguments (no DSL syntax required) to safely rename one symbol—function, class, interface, type, enum, variable, Class.member, Interface.prop, Type.prop, or Enum.member—across the entire project with atomic tsc verification and rollback. Use tsop_apply instead when combining multiple operations in one atomic transaction, or tsop_py_apply / tsop_poly_apply for Python/Rust. Returns JSON with txId, changedFiles, and tsc verification status.',
+    annotations: {
+      title: 'Rename Single TypeScript Symbol',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string' },
-        subDir: { type: 'string' },
-        file: { type: 'string', description: 'Relative file path declaring the symbol.' },
-        oldName: { type: 'string', description: 'Current symbol name (supports Parent.member).' },
-        newName: { type: 'string', description: 'New valid TypeScript identifier.' },
-        dryRun: { type: 'boolean' },
-        strictCheck: { type: 'boolean' },
+        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        file: { type: 'string', description: 'Relative file path declaring the symbol (e.g. "src/price.ts").' },
+        oldName: { type: 'string', description: 'Current symbol name or Parent.member (e.g. "price", "Order.total").' },
+        newName: { type: 'string', description: 'New valid TypeScript identifier (e.g. "totalPrice").' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, preview diff and tsc check without writing to disk.' },
+        strictCheck: { type: 'boolean', default: true, description: 'If true (default), automatically roll back if any new tsc error occurs.' },
       },
       required: ['projectDir', 'file', 'oldName', 'newName'],
     },
@@ -132,21 +204,28 @@ const TOOLS = [
   {
     name: 'tsop_signature',
     description:
-      'Add, drop, or reorder function/method/constructor parameters and propagate argument updates to every call site across the project with atomic tsc verification.',
+      'Single-operation TypeScript shortcut with typed arguments (no DSL syntax required) to add, drop, or reorder parameters on one function, method, or class constructor and update every call site across the project with atomic tsc verification. Use tsop_apply instead when combining multiple operations in one atomic transaction, or tsop_py_apply / tsop_poly_apply for Python/Rust. Returns JSON with txId, changedFiles, and tsc verification status.',
+    annotations: {
+      title: 'Update Single TypeScript Signature',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string' },
-        subDir: { type: 'string' },
-        action: { type: 'string', enum: ['add', 'drop', 'reorder'] },
-        file: { type: 'string' },
-        funcName: { type: 'string', description: 'Function name, Class.method, or Class.constructor.' },
-        paramDecl: { type: 'string', description: 'For action="add": e.g. "strict: boolean = false".' },
-        callArg: { type: 'string', description: 'For action="add": argument passed to call sites ("_" to skip).' },
-        paramName: { type: 'string', description: 'For action="drop": parameter name to remove.' },
-        paramOrder: { type: 'string', description: 'For action="reorder": comma-separated new parameter order (e.g. "b, a").' },
-        dryRun: { type: 'boolean' },
-        strictCheck: { type: 'boolean' },
+        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        action: { type: 'string', enum: ['add', 'drop', 'reorder'], description: 'Signature mutation to perform: "add", "drop", or "reorder".' },
+        file: { type: 'string', description: 'Relative file path declaring the function or class.' },
+        funcName: { type: 'string', description: 'Target name: top-level function, Class.method, or Class.constructor.' },
+        paramDecl: { type: 'string', description: 'Required for action="add": parameter declaration (e.g. "strict: boolean = false").' },
+        callArg: { type: 'string', description: 'Optional for action="add": argument expression inserted at call sites (use "_" to omit).' },
+        paramName: { type: 'string', description: 'Required for action="drop": existing parameter name to remove.' },
+        paramOrder: { type: 'string', description: 'Required for action="reorder": comma-separated new parameter order (e.g. "b, a").' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, simulate changes without writing to disk.' },
+        strictCheck: { type: 'boolean', default: true, description: 'If true (default), roll back automatically on any new tsc diagnostic error.' },
       },
       required: ['projectDir', 'action', 'file', 'funcName'],
     },
@@ -154,17 +233,24 @@ const TOOLS = [
   {
     name: 'tsop_move',
     description:
-      'Move a top-level TypeScript symbol (function, class, interface, type, enum, const) to another existing or new file, auto-transferring dependencies and updating all cross-file imports & barrel re-exports.',
+      'Single-operation TypeScript shortcut with typed arguments (no DSL syntax required) to move one top-level symbol (function, class, interface, type, enum, or const) to another existing or new file, transferring local dependencies and updating all cross-file imports and barrel re-exports with atomic tsc verification. Use tsop_apply instead for multi-op atomic batches, or tsop_py_apply / tsop_poly_apply for Python/Rust. Returns JSON with txId, changedFiles, and tsc status.',
+    annotations: {
+      title: 'Move Single TypeScript Symbol',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string' },
-        subDir: { type: 'string' },
-        fromFile: { type: 'string', description: 'Relative source file path.' },
-        symbol: { type: 'string', description: 'Top-level symbol name to move.' },
-        toFile: { type: 'string', description: 'Relative destination file path (created if new).' },
-        dryRun: { type: 'boolean' },
-        strictCheck: { type: 'boolean' },
+        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        fromFile: { type: 'string', description: 'Relative path of the source TypeScript file.' },
+        symbol: { type: 'string', description: 'Top-level exported or internal symbol name to relocate.' },
+        toFile: { type: 'string', description: 'Relative path of the destination TypeScript file (created automatically if new).' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, preview the move and tsc verification without modifying disk.' },
+        strictCheck: { type: 'boolean', default: true, description: 'If true (default), roll back automatically on any new tsc diagnostic error.' },
       },
       required: ['projectDir', 'fromFile', 'symbol', 'toFile'],
     },
@@ -172,13 +258,20 @@ const TOOLS = [
   {
     name: 'tsop_undo',
     description:
-      'Safely roll back the latest (or specified txId) TS-Op transaction from .tsop/journal.jsonl. Detects external user edits via SHA-256 hash verification before restoring.',
+      'Roll back the latest (or specified txId) TS-Op / Py-Op / Rs-Op transaction recorded in .tsop/journal.jsonl. Performs SHA-256 conflict detection so external user edits are never silently overwritten unless force=true. Returns JSON listing restored files, removed newly-created files, and transaction status.',
+    annotations: {
+      title: 'Undo Refactor Transaction',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string' },
-        txId: { type: 'string', description: 'Optional specific transaction ID to undo (defaults to latest active).' },
-        force: { type: 'boolean', description: 'Override conflict check if files were edited externally.' },
+        projectDir: { type: 'string', description: 'Path to the project root containing .tsop/journal.jsonl.' },
+        txId: { type: 'string', description: 'Optional specific transaction ID to revert (defaults to the most recent active transaction).' },
+        force: { type: 'boolean', default: false, description: 'If true, overwrite files even if external edits changed their SHA-256 hash since the transaction.' },
       },
       required: ['projectDir'],
     },
@@ -186,50 +279,50 @@ const TOOLS = [
   {
     name: 'tsop_history',
     description:
-      'Inspect recent TS-Op transactions and cumulative token savings / latency telemetry from .tsop/journal.jsonl.',
+      'Read recent TS-Op / Py-Op / Rs-Op transactions and cumulative output-token savings and latency telemetry from .tsop/journal.jsonl. Use to find a txId for tsop_undo or tsop_verify. Returns JSON summary and transaction entries.',
+    annotations: {
+      title: 'List Refactor Transaction History',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string' },
-        limit: { type: 'number', description: 'Max transactions to return (default: 20).' },
+        projectDir: { type: 'string', description: 'Path to the project root containing .tsop/journal.jsonl.' },
+        limit: { type: 'number', default: 20, description: 'Maximum number of recent transactions to return (default: 20).' },
       },
       required: ['projectDir'],
     },
   },
   {
-    name: 'tsop_plan',
-    description:
-      'Simulate a batch of TS-Op commands without modifying disk: returns blast radius (affected files, hunk counts), risk level (LOW/MEDIUM/HIGH/BLOCKED), policy pre-check, tsc error delta, and token savings.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        projectDir: { type: 'string', description: 'Path to the TypeScript project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
-        ops: { type: 'string', description: 'One or more TS-Op commands separated by newlines.' },
-        strictCheck: { type: 'boolean' },
-      },
-      required: ['projectDir', 'ops'],
-    },
-  },
-  {
     name: 'tsop_verify',
     description:
-      'Generate, Ed25519-sign, or cryptographically verify tamper-evident PR Verification Receipts (single or batch --all across TS-Op & Py-Op transactions).',
+      'Manage and cryptographically verify tamper-evident Op-Protocol PR Verification Receipts stored under .tsop/receipts/ (covering TS-Op, Py-Op, and Rs-Op transactions). Supports four explicit modes: (1) "verify" (default) validates one receipt SHA-256 file integrity, optional Ed25519 signature, and optional tsc re-check; (2) "generate" builds a receipt from .tsop/journal.jsonl (with optional Ed25519 signing and disk write); (3) "verify_all" runs a batch CI gate over all receipts in .tsop/receipts/; (4) "keygen" creates a local Ed25519 key pair in .tsop/keys/. Use tsop_audit instead when checking Git PR diffs or coverage % against an org trust store. Returns JSON with ok, status (VERIFIED/TAMPERED/DRIFT_DETECTED/INVALID_SIGNATURE/UNSIGNED), and signatureStatus.',
+    annotations: {
+      title: 'Generate or Verify Ed25519 Receipts',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string', description: 'Path to the project root.' },
+        projectDir: { type: 'string', description: 'Path to the project root containing .tsop/journal.jsonl and .tsop/receipts/.' },
         mode: {
           type: 'string',
           enum: ['verify', 'generate', 'verify_all', 'keygen'],
-          description: '"verify" (default), "generate" (create receipt), "verify_all" (batch CI gate), or "keygen" (generate Ed25519 key pair).',
+          default: 'verify',
+          description: 'Action mode: "verify" (check single receipt), "generate" (issue receipt from journal), "verify_all" (batch CI gate), or "keygen" (create Ed25519 signing key pair).',
         },
-        txId: { type: 'string', description: 'Optional transaction ID (defaults to latest active).' },
-        receiptPath: { type: 'string', description: 'Optional path to an external receipt JSON file.' },
-        writeFile: { type: 'boolean', description: 'When mode="generate", save receipt to .tsop/receipts/<txId>.json.' },
-        sign: { type: 'boolean', description: 'When mode="generate", sign receipt with Ed25519 private key.' },
-        requireSignature: { type: 'boolean', description: 'When verifying, fail if receipt lacks a valid Ed25519 signature.' },
-        typecheck: { type: 'boolean', description: 'When verifying, also re-run incremental tsc check.' },
+        txId: { type: 'string', description: 'Optional transaction ID for mode="verify" or "generate" (defaults to latest active transaction in journal).' },
+        receiptPath: { type: 'string', description: 'Optional path to an external receipt JSON file when mode="verify".' },
+        writeFile: { type: 'boolean', default: false, description: 'When mode="generate", save the generated receipt to .tsop/receipts/<txId>.json.' },
+        sign: { type: 'boolean', default: false, description: 'When mode="generate", sign the receipt using the local Ed25519 private key.' },
+        requireSignature: { type: 'boolean', default: false, description: 'When mode="verify" or "verify_all", fail if any receipt lacks a valid Ed25519 signature.' },
+        typecheck: { type: 'boolean', default: false, description: 'When mode="verify" or "verify_all", also re-run incremental tsc typechecking.' },
       },
       required: ['projectDir'],
     },
@@ -237,12 +330,19 @@ const TOOLS = [
   {
     name: 'tsop_py_map',
     description:
-      'Op-Protocol v1 Python adapter: generate a compact AST-parsed symbol map for a Python repository (zero external pip deps).',
+      'Generate a compact AST-parsed symbol map for a Python-only repository using Python stdlib ast (zero external pip dependencies). Use before tsop_py_apply to inspect Python modules, classes, functions, methods, and imports without reading full source files. Do NOT use for TypeScript-only repos (use tsop_map) or mixed TS/Python/Rust monorepos (use tsop_poly_map). Returns JSON with ok, fileCount, symbol counts, token compression stats, and compact symbolMap text.',
+    annotations: {
+      title: 'Map Python AST Symbols',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string', description: 'Path to the Python project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
+        projectDir: { type: 'string', description: 'Absolute or relative path to the Python project root.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir to limit Python AST scanning (e.g. "app" or "src").' },
       },
       required: ['projectDir'],
     },
@@ -250,14 +350,21 @@ const TOOLS = [
   {
     name: 'tsop_py_apply',
     description:
-      'Op-Protocol v1 Python AST semantic refactoring (@rename, @addparam, @move) with atomic Python compile verification, shared journal, and Ed25519-verifiable receipts.',
+      'Execute Python-only Op-Protocol v1 AST semantic refactoring (@rename, @addparam, @move) with atomic Python compile/syntax verification, automatic rollback on SyntaxError, and shared .tsop/journal.jsonl logging. Use for Python-only repositories. Do NOT use for TypeScript (use tsop_rename/tsop_signature/tsop_move/tsop_apply) or mixed-language / Rust repos or one-shot Ed25519 receipt signing (use tsop_poly_apply). Returns JSON with ok, txId, changedFiles, and rollback status.',
+    annotations: {
+      title: 'Apply Python AST Refactor',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         projectDir: { type: 'string', description: 'Path to the Python project root.' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
-        ops: { type: 'string', description: 'Py-Op commands (@rename, @addparam, @move) separated by newlines.' },
-        dryRun: { type: 'boolean', description: 'Preview diff & syntax check without writing to disk.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        ops: { type: 'string', description: 'Newline-separated Py-Op commands (@rename, @addparam, @move).' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, preview diffs and Python syntax verification without writing to disk.' },
       },
       required: ['projectDir', 'ops'],
     },
@@ -265,13 +372,20 @@ const TOOLS = [
   {
     name: 'tsop_poly_map',
     description:
-      'Op-Protocol v1 Universal Polyglot Mapper: auto-detects TypeScript, Python, and Rust files in a monorepo and returns compact compiler/AST symbol maps in one call.',
+      'Auto-detect and map symbols across mixed-language monorepos containing TypeScript, Python, and/or Rust files in a single call. Use for Rust repos or polyglot monorepos. For single-language repos, prefer tsop_map (TypeScript-only) or tsop_py_map (Python-only). Returns JSON with detected languages and per-language compact symbol maps.',
+    annotations: {
+      title: 'Map Polyglot Monorepo Symbols',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        projectDir: { type: 'string', description: 'Path to the polyglot repository root.' },
-        language: { type: 'string', enum: ['auto', 'typescript', 'python', 'rust'], description: 'Language filter or "auto" (default).' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
+        projectDir: { type: 'string', description: 'Path to the polyglot or Rust repository root.' },
+        language: { type: 'string', enum: ['auto', 'typescript', 'python', 'rust'], default: 'auto', description: 'Language filter ("typescript", "python", "rust") or "auto" (default) to scan all detected languages.' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
       },
       required: ['projectDir'],
     },
@@ -279,17 +393,24 @@ const TOOLS = [
   {
     name: 'tsop_poly_apply',
     description:
-      'Op-Protocol v1 Universal Polyglot Refactoring Engine: auto-routes TypeScript (tsc), Python (ast/compile), or Rust (rustc/cargo) semantic ops (@rename, @addparam, @move) with atomic compiler rollback and optional one-shot Ed25519 receipt signing.',
+      'Execute Op-Protocol v1 semantic refactors (@rename, @addparam, @move) for Rust (rustc/cargo) or mixed-language (TS + Python + Rust) monorepos—or any refactor where you want automatic one-shot Ed25519 receipt signing—with atomic compiler rollback. For pure TypeScript refactors without one-shot signing, prefer tsop_rename/tsop_signature/tsop_move/tsop_apply; for pure Python refactors, prefer tsop_py_apply. Returns JSON with ok, adapter language, txId, changedFiles, and optional signed receipt.',
+    annotations: {
+      title: 'Apply Polyglot or Rust Refactor',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         projectDir: { type: 'string', description: 'Path to the repository root.' },
-        language: { type: 'string', enum: ['auto', 'typescript', 'python', 'rust'], description: 'Target language or "auto" (inferred from file extensions in ops).' },
-        subDir: { type: 'string', description: 'Optional subdirectory.' },
-        ops: { type: 'string', description: 'Op-Protocol v1 commands separated by newlines.' },
-        dryRun: { type: 'boolean', description: 'Simulate without mutating disk.' },
-        sign: { type: 'boolean', description: 'Automatically issue and Ed25519-sign a PR verification receipt on success.' },
-        writeReceipt: { type: 'boolean', description: 'Automatically write receipt to .tsop/receipts/<txId>.json.' },
+        language: { type: 'string', enum: ['auto', 'typescript', 'python', 'rust'], default: 'auto', description: 'Target language adapter or "auto" (default, inferred from file extensions in ops).' },
+        subDir: { type: 'string', description: 'Optional subdirectory inside projectDir.' },
+        ops: { type: 'string', description: 'Newline-separated Op-Protocol v1 commands (@rename, @addparam, @move).' },
+        dryRun: { type: 'boolean', default: false, description: 'If true, simulate edits and compiler checks without mutating disk.' },
+        sign: { type: 'boolean', default: false, description: 'If true, automatically generate and Ed25519-sign a PR verification receipt on success.' },
+        writeReceipt: { type: 'boolean', default: false, description: 'If true, save the receipt to .tsop/receipts/<txId>.json (enabled automatically when sign=true).' },
       },
       required: ['projectDir', 'ops'],
     },
@@ -297,16 +418,23 @@ const TOOLS = [
   {
     name: 'tsop_audit',
     description:
-      'Git-Native PR Diff Compliance Auditor: inspects git diff/status against Ed25519-signed Op-Protocol receipts, honors Org Multi-Key Trust Store (.tsop/trusted-keys.json) revocations, computes compiler-verified coverage %, and returns Markdown compliance report.',
+      'Read-only Git-Native PR Diff Compliance Auditor: compares git diff or working-tree changes against Ed25519-signed Op-Protocol receipts, enforces Org Multi-Key Trust Store (.tsop/trusted-keys.json) revocations, computes compiler-verified coverage %, and returns a Markdown compliance report. Use for CI/PR compliance gates; use tsop_verify instead to generate keys/receipts or verify a single receipt file directly. Returns JSON with ok, compliant, coveragePct, per-file status, and markdownReport.',
+    annotations: {
+      title: 'Audit Git PR Diff Compliance',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
         projectDir: { type: 'string', description: 'Path to the Git repository root.' },
-        baseRef: { type: 'string', description: 'Optional base Git ref (e.g. "main"). Omit to audit working tree.' },
-        headRef: { type: 'string', description: 'Optional head Git ref (defaults to "HEAD").' },
-        requireSignature: { type: 'boolean', description: 'Require valid Ed25519 signatures for compliant files.' },
-        minCoverage: { type: 'number', description: 'Minimum compiler-verified coverage percentage (0-100).' },
-        typecheck: { type: 'boolean', description: 'Also re-run TypeScript typecheck on receipts.' },
+        baseRef: { type: 'string', description: 'Optional base Git ref (e.g. "main" or commit SHA). Omit to audit the current working tree.' },
+        headRef: { type: 'string', default: 'HEAD', description: 'Optional head Git ref when baseRef is set (default: "HEAD").' },
+        requireSignature: { type: 'boolean', default: false, description: 'If true, count only files backed by a valid, non-revoked Ed25519 signature as compliant.' },
+        minCoverage: { type: 'number', default: 0, description: 'Minimum required compiler-verified file coverage percentage (0 to 100) to pass the gate.' },
+        typecheck: { type: 'boolean', default: false, description: 'If true, also re-run TypeScript typechecking on verified receipts.' },
       },
       required: ['projectDir'],
     },
@@ -608,6 +736,7 @@ export function startMcpStdioServer() {
           protocolVersion,
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER_INFO,
+          instructions: SERVER_INSTRUCTIONS,
         },
       });
       return;

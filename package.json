@@ -1,6 +1,6 @@
 {
   "name": "tsop-mcp",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "mcpName": "io.github.raytoto0423/tsop-mcp",
   "description": "Compiler-backed semantic refactoring MCP server & CLI (TS-Op + Py-Op + Rs-Op) with atomic rollback, Ed25519 receipts, and Git PR audit.",
   "type": "module",
@@ -53,6 +53,7 @@
     "smithery.yaml",
     "glama.json",
     "demo/Gemini-30s-demo.svg",
+    "demo/Gemini-30s-demo.gif",
     "Gemini-tsop-engine.mjs",
     "Gemini-tsop-daemon.mjs",
     "Gemini-pyop-adapter.mjs",

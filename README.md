@@ -15,7 +15,9 @@ Instead of asking AI coding agents to emit thousands of tokens of fragile `searc
 
 ## 30-Second Visual Comparison
 
-![tsop-mcp 30-second side-by-side comparison](./demo/Gemini-30s-demo.svg)
+![tsop-mcp 30-second animated comparison](./demo/Gemini-30s-demo.gif)
+
+<sub>Static vector version: [demo/Gemini-30s-demo.svg](./demo/Gemini-30s-demo.svg)</sub>
 
 | Approach | Agent Output Needed for Multi-File Refactor | Compiler Verification | Rollback on Regression |
 | :--- | :--- | :--- | :--- |
