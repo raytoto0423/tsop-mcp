@@ -2,6 +2,17 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [Unreleased]
+
+### Fixed (V3-01..V3-24)
+- **Containment**: `subDir`, `journalPath`, receipt `subDir`, git-hook name and daemon `rootDir` can no longer escape the project root; `protectedPaths` is evaluated on project-relative paths even with `subDir`, with a linear-time glob matcher (no ReDoS).
+- **MCP**: `tsop_signature` rejects intra-line DSL injection (unbalanced `paramDecl`/`callArg`, `call:` inside `paramDecl`); header-framed input starting with `Content-Type` is no longer parsed as NDJSON.
+- **TS-Op**: `@rename` refuses to hijack used lib globals and implicit-protocol member names (`toString`, `then`, ...); `@reorderparam` detects destructuring writes and live ESM `let` bindings; `@dropparam` refuses getter defaults and parameter properties; `@move` refuses aliased imports of the destination, keeps BOM/shebang/`'use client'` first; `@replace` only strips an outer fence, replaces the overload implementation, and CLI `--file` no longer rewrites `\n`.
+- **Py-Op**: scope-aware `@rename` (parameters, locals, comprehensions, `global`), stdlib receivers are not renamed, `@addparam` is receiver-aware and accepts nested parentheses, `@move` normalizes paths, refuses self-move/import collisions/duplicate defs/module-attribute use and rewrites nested imports.
+- **Rs-Op**: `@move` self-move rejected and visibility decided from the item (not doc comments); `@rename` handles tuple patterns, nested `impl` blocks and same-stem modules; `@addparam` is scoped to the target module, accepts tuple/`fn()` types; emoji char literals and `impl a::Type` parse correctly.
+- **Audit/daemon**: `auditGitPr` fails on unreadable receipts, supports non-ASCII paths and monorepo sub-directories; daemon decodes split UTF-8, echoes request ids on errors and retries transient connect errors.
+- Added `Claude-v058-bugfix-test.mjs` (26 checks).
+
 ## [0.5.5] - 2026-12-29
 
 ### Fixed

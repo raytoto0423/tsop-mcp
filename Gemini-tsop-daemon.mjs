@@ -4,8 +4,9 @@
 // Uses Windows Named Pipe (\\.\pipe\tsop-daemon-<hash>) or POSIX Unix Domain Socket.
 
 import net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
-import { join, resolve, dirname } from 'node:path';
+import { join, resolve, dirname, relative, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
@@ -51,11 +52,29 @@ export function readDaemonMeta(rootDir) {
   }
 }
 
-export function callDaemon(endpoint, method, params = {}, timeoutMs = 30000) {
+export async function callDaemon(endpoint, method, params = {}, timeoutMs = 30000) {
+  // Bursts of simultaneous clients can hit transient connect errors (busy named pipe / listen backlog): retry those only.
+  const RETRYABLE = new Set(['EBUSY', 'ECONNREFUSED', 'ECONNRESET', 'EAGAIN', 'EPIPE']);
+  let lastErr;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await callDaemonOnce(endpoint, method, params, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      if (!(err && err.connectPhase && RETRYABLE.has(err.code))) throw err;
+      await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.floor(Math.random() * 25)));
+    }
+  }
+  throw lastErr;
+}
+
+function callDaemonOnce(endpoint, method, params = {}, timeoutMs = 30000) {
   return new Promise((resolvePromise, rejectPromise) => {
     const reqId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     let settled = false;
     let buf = '';
+    let connected = false;
+    const decoder = new StringDecoder('utf8');
     const socket = net.createConnection(endpoint);
 
     const timer = setTimeout(() => {
@@ -76,11 +95,12 @@ export function callDaemon(endpoint, method, params = {}, timeoutMs = 30000) {
     };
 
     socket.on('connect', () => {
+      connected = true;
       socket.write(JSON.stringify({ id: reqId, method, params }) + '\n');
     });
 
     socket.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += decoder.write(chunk);
       const nl = buf.indexOf('\n');
       if (nl !== -1) {
         const line = buf.slice(0, nl).trim();
@@ -95,6 +115,7 @@ export function callDaemon(endpoint, method, params = {}, timeoutMs = 30000) {
     });
 
     socket.on('error', (err) => {
+      if (!connected) err.connectPhase = true;
       finish(err);
     });
   });
@@ -174,6 +195,10 @@ export async function startDaemonServer(opts = {}) {
     requestCount++;
     resetIdleTimer();
     const targetDir = params.rootDir ? resolve(params.rootDir) : absRoot;
+    {
+      const relT = relative(absRoot, targetDir);
+      if (relT.startsWith('..') || isAbsolute(relT)) throw new Error(`Daemon request rootDir is outside the daemon root: ${params.rootDir}`);
+    }
     const targetSub = params.subDir !== undefined ? params.subDir : subDir;
 
     if (method === 'ping') {
@@ -252,22 +277,25 @@ export async function startDaemonServer(opts = {}) {
       // Ignore client disconnects (EPIPE / ECONNRESET) gracefully
     });
     let buf = '';
+    const decoder = new StringDecoder('utf8');
     socket.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += decoder.write(chunk);
       let nl;
       while ((nl = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
+        let reqId = null;
         try {
           const req = JSON.parse(line);
+          if (req && typeof req === 'object' && req.id !== undefined) reqId = req.id;
           const result = handleMethod(req.method, req.params || {});
           if (!socket.destroyed && socket.writable) {
             socket.write(JSON.stringify({ id: req.id, result }) + '\n');
           }
         } catch (err) {
           if (!socket.destroyed && socket.writable) {
-            socket.write(JSON.stringify({ id: null, error: err?.message || String(err) }) + '\n');
+            socket.write(JSON.stringify({ id: reqId, error: err?.message || String(err) }) + '\n');
           }
         }
       }

@@ -350,6 +350,42 @@ function handleToolCall(name, rawArgs = {}) {
           throw new Error(`Invalid argument "${k}": must be a single-line string (line breaks are not allowed in shortcut tools).`);
         }
       }
+      // Intra-line injection guards: paramDecl/callArg must have balanced brackets/quotes and no DSL tokens;
+      // identifier-like args must not contain whitespace or DSL separators.
+      const balanced = (str) => {
+        const pairs = { ')': '(', ']': '[', '}': '{' };
+        const st = [];
+        let q = null;
+        for (let i = 0; i < str.length; i++) {
+          const c = str[i];
+          if (q) {
+            if (c === '\\') i++;
+            else if (c === q) q = null;
+            continue;
+          }
+          if (c === '"' || c === "'" || c === '`') q = c;
+          else if ('([{'.includes(c)) st.push(c);
+          else if (pairs[c]) {
+            if (st.pop() !== pairs[c]) return false;
+          }
+        }
+        return !q && st.length === 0;
+      };
+      for (const k of ['paramDecl', 'callArg']) {
+        const v = args[k];
+        if (typeof v === 'string' && !balanced(v)) {
+          throw new Error(`Invalid argument "${k}": unbalanced brackets or quotes (possible DSL injection).`);
+        }
+      }
+      if (typeof args.paramDecl === 'string' && /(^|[\s)])call:/.test(args.paramDecl)) {
+        throw new Error('Invalid argument "paramDecl": must not contain "call:" (use callArg).');
+      }
+      for (const k of ['oldName', 'newName', 'funcName', 'paramName', 'symbol']) {
+        const v = args[k];
+        if (typeof v === 'string' && /[\s>]|->/.test(v)) {
+          throw new Error(`Invalid argument "${k}": must not contain whitespace or "->".`);
+        }
+      }
     }
 
     if (name === 'tsop_rename') {
@@ -657,7 +693,7 @@ export function startMcpStdioServer() {
       if (buf.length === 0) return;
 
       const headHint = buf.subarray(0, 200).toString('ascii').toLowerCase();
-      const looksHeaderFramed = /^(content-length|content-type):/.test(headHint) && headHint.includes('content-length:');
+      const looksHeaderFramed = /^content-(length|type):/.test(headHint);
       if (looksHeaderFramed) {
         framingMode = 'content-length';
         let headerEnd = buf.indexOf('\r\n\r\n');

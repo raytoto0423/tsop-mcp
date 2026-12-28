@@ -396,9 +396,11 @@ async function runCli() {
         }
       } else if (subCmd === 'plan' || subCmd === 'apply') {
         let ops = flags.ops;
+        const opsFromFile = !ops && !!flags.file;
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
-        ops = ops.replace(/\\n/g, '\n');
+        // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
+        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
         const res =
           subCmd === 'plan'
             ? planRustTransactionOnDisk(dir, ops, { subDir: flags.sub })
@@ -445,9 +447,11 @@ async function runCli() {
         else console.log(res.combinedMapText || res.mapText || res.symbolMap);
       } else if (subCmd === 'plan' || subCmd === 'apply') {
         let ops = flags.ops;
+        const opsFromFile = !ops && !!flags.file;
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
-        ops = ops.replace(/\\n/g, '\n');
+        // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
+        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
         const res =
           subCmd === 'plan'
             ? defaultRegistry.planPolyglot(dir, ops, { language: flags.lang || 'auto', subDir: flags.sub })
@@ -480,9 +484,11 @@ async function runCli() {
         }
       } else if (subCmd === 'plan' || subCmd === 'apply') {
         let ops = flags.ops;
+        const opsFromFile = !ops && !!flags.file;
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
-        ops = ops.replace(/\\n/g, '\n');
+        // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
+        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
         const res = subCmd === 'plan'
           ? planPythonTransactionOnDisk(dir, ops, { subDir: flags.sub })
           : executePythonTransactionOnDisk(dir, ops, {
@@ -563,9 +569,11 @@ async function runCli() {
       const dir = pos[0];
       if (!dir) throw new Error('Missing <projectDir>');
       let ops = flags.ops;
+      const opsFromFile = !ops && !!flags.file;
       if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
       if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
-      ops = ops.replace(/\\n/g, '\n');
+      // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
+        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
       const res = await tryDaemonOrDirect(
         !!flags.daemon,
         dir,
@@ -639,9 +647,11 @@ async function runCli() {
       const dir = pos[0];
       if (!dir) throw new Error('Missing <projectDir>');
       let ops = flags.ops;
+      const opsFromFile = !ops && !!flags.file;
       if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
       if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
-      ops = ops.replace(/\\n/g, '\n');
+      // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
+        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
       const res = await tryDaemonOrDirect(
         !!flags.daemon,
         dir,

@@ -128,43 +128,74 @@ export function loadPolicy(absRoot, overrides = {}) {
       // ignore malformed config
     }
   }
-  return {
+  const merged = {
     ...DEFAULT_POLICY,
     ...fileCfg,
     ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)),
   };
-}
-
-function globToRegex(pattern) {
-  const norm = pattern.replace(/\\/g, '/');
-  let re = '^';
-  for (let i = 0; i < norm.length; i++) {
-    const ch = norm[i];
-    if (ch === '*') {
-      if (norm[i + 1] === '*') {
-        if (norm[i + 2] === '/') {
-          re += '(?:.*/)?';
-          i += 2;
-        } else {
-          re += '.*';
-          i += 1;
-        }
-      } else {
-        re += '[^/]*';
-      }
-    } else if (ch === '?') {
-      re += '[^/]';
-    } else if ('\\^$.|+()[]{}'.includes(ch)) {
-      re += '\\' + ch;
-    } else {
-      re += ch;
-    }
+  if (typeof merged.journalPath !== 'string' || !merged.journalPath) merged.journalPath = DEFAULT_POLICY.journalPath;
+  {
+    const root = resolve(absRoot);
+    const rel = relative(root, resolve(root, merged.journalPath));
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`journalPath "${merged.journalPath}" escapes the project root.`);
   }
-  re += '$';
-  return new RegExp(re);
+  return merged;
 }
 
-export function evaluatePolicy(policy, diffInfo, changedFiles) {
+function segToRegex(seg) {
+  let re = '^';
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (ch === '*') {
+      while (seg[i + 1] === '*') i++;
+      re += '[^/]*';
+    } else if (ch === '?') re += '[^/]';
+    else if ('\\^$.|+()[]{}'.includes(ch)) re += '\\' + ch;
+    else re += ch;
+  }
+  return new RegExp(re + '$');
+}
+
+// Linear-time segment glob matcher (memoized DP; no catastrophic backtracking on `**/**/...`).
+export function globMatch(pattern, path) {
+  const pat = String(pattern).replace(/\\/g, '/').split('/').filter((x, i, arr) => !(x === '' && i > 0 && i < arr.length - 1));
+  const segs = String(path).replace(/\\/g, '/').split('/').filter((x) => x !== '' && x !== '.');
+  // collapse consecutive ** segments
+  const P = [];
+  for (const x of pat) {
+    if (x === '**' && P[P.length - 1] === '**') continue;
+    P.push(x);
+  }
+  const res = P.map((x) => (x === '**' ? null : segToRegex(x)));
+  const memo = new Map();
+  const go = (i, j) => {
+    const key = i * 100003 + j;
+    if (memo.has(key)) return memo.get(key);
+    let r;
+    if (i === P.length) r = j === segs.length;
+    else if (P[i] === '**') {
+      r = false;
+      for (let k = j; k <= segs.length && !r; k++) r = go(i + 1, k);
+    } else r = j < segs.length && res[i].test(segs[j]) && go(i + 1, j + 1);
+    memo.set(key, r);
+    return r;
+  };
+  return go(0, 0);
+}
+
+// Resolve a user-supplied subDir and refuse anything that escapes the project root.
+export function resolveContainedSubDir(absRoot, subDir, label = 'subDir') {
+  const root = resolve(absRoot);
+  if (!subDir) return root;
+  const full = resolve(root, subDir);
+  const rel = relative(root, full);
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`${label} "${subDir}" escapes the project root.`);
+  }
+  return full;
+}
+
+export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') {
   const violations = [];
   if (typeof policy.maxChangedFiles === 'number' && changedFiles.length > policy.maxChangedFiles) {
     violations.push(
@@ -172,10 +203,11 @@ export function evaluatePolicy(policy, diffInfo, changedFiles) {
     );
   }
   if (Array.isArray(policy.protectedPaths) && policy.protectedPaths.length > 0) {
-    const matchers = policy.protectedPaths.map((p) => ({ pattern: p, re: globToRegex(p) }));
+    const matchers = policy.protectedPaths.filter((p) => typeof p === 'string' && p.length <= 1024).map((p) => ({ pattern: p }));
+    const pre = pathPrefix ? String(pathPrefix).replace(/\\/g, '/').replace(/\/+$/, '') + '/' : '';
     for (const rel of changedFiles) {
       for (const m of matchers) {
-        if (m.re.test(rel)) {
+        if (globMatch(m.pattern, rel) || (pre && globMatch(m.pattern, pre + rel))) {
           violations.push(`File "${rel}" is protected by policy pattern "${m.pattern}".`);
         }
       }
@@ -362,7 +394,7 @@ export function getProjectDiskCacheStats() {
 
 export function loadProjectFromDisk(rootDir, opts = {}) {
   const absRoot = resolve(rootDir);
-  const scanRoot = opts.subDir ? resolve(absRoot, opts.subDir) : absRoot;
+  const scanRoot = resolveContainedSubDir(absRoot, opts.subDir);
   if (!existsSync(scanRoot)) {
     throw new Error(`Directory not found: ${scanRoot}`);
   }
@@ -1421,8 +1453,35 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
     for (const sym of checker.getSymbolsInScope(node, flags)) {
       if (sym.getName() !== newName || sym === oldSym) continue;
       const decls = sym.declarations || [];
-      if (decls.length && decls.every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) continue;
+      if (decls.length && decls.every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+        // A default-lib global (isNaN, parseInt, Number, ...) is only safe to shadow if nothing in the
+        // project actually uses it; otherwise those uses would silently bind to the renamed symbol.
+        let used = false;
+        for (const psf of program.getSourceFiles()) {
+          if (used) break;
+          if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
+          (function scan(n) {
+            if (used) return;
+            if (ts.isIdentifier(n) && n.text === newName && checker.getSymbolAtLocation(n) === sym) used = true;
+            else ts.forEachChild(n, scan);
+          })(psf);
+        }
+        if (used) {
+          throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is a global (lib) symbol used in this project and would be hijacked. Choose a different name.`);
+        }
+        continue;
+      }
       throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is already declared in scope at ${rel}. Choose a different name.`);
+    }
+  }
+  // Implicit-protocol guard: renaming a member to a name JS runtimes call implicitly changes behavior silently.
+  {
+    const IMPLICIT = new Set(['toString', 'valueOf', 'toLocaleString', 'toJSON', 'then', 'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', '__proto__', 'catch', 'finally', 'next', 'return', 'throw']);
+    const par = idNode.parent;
+    const container = par && par.parent;
+    const isMemberLike = par && par.name === idNode && container && (ts.isClassDeclaration(container) || ts.isClassExpression(container) || ts.isInterfaceDeclaration(container) || ts.isObjectLiteralExpression(container) || ts.isTypeLiteralNode(container));
+    if (isMemberLike && IMPLICIT.has(newName) && !IMPLICIT.has(symbolName.split('.').pop())) {
+      throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: "${newName}" is invoked implicitly by the JS runtime (e.g. String(x), JSON.stringify, await) and would change behavior. Choose a different name.`);
     }
   }
   // Member rename guard: a related class (ancestor/descendant) that already has a member named newName
@@ -1630,7 +1689,8 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
   }
   {
     const pn = realParams(impl)[paramIdx];
-    if (pn.initializer && hasEffect(pn.initializer)) throw new Error(`@dropparam cannot drop ${paramName}: its default value has side effects`);
+    if (pn.initializer && (hasEffect(pn.initializer) || mayRunUserCode(pn.initializer))) throw new Error(`@dropparam cannot drop ${paramName}: its default value has side effects or may run user code (getter/call/coercion)`);
+    if (ts.canHaveModifiers(pn) && (ts.getModifiers(pn) || []).length > 0) throw new Error(`@dropparam cannot drop ${paramName}: it is a parameter property (declares a class field), so dropping it would remove the property`);
     if (ts.isIdentifier(pn.name)) {
       const used = (service.findReferences(vp, pn.name.getStart(sf)) || []).some((sym) => sym.references.some((r) => !r.isDefinition));
       if (used) throw new Error(`@dropparam cannot drop ${paramName}: it is still used inside ${funcName}`);
@@ -1818,7 +1878,16 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
           if (!ts.isIdentifier(a)) return false;
           const sym = rChecker.getSymbolAtLocation(a);
           if (!sym) return false;
-          if (sym.flags & ts.SymbolFlags.Alias) return true;
+          let sym0 = sym;
+          if (sym0.flags & ts.SymbolFlags.Alias) {
+            // Imported binding is live: only stable when the original is const / function / class / enum.
+            let target;
+            try { target = rChecker.getAliasedSymbol(sym0); } catch { return false; }
+            if (!target || !target.valueDeclaration) return false;
+            const td = target.valueDeclaration;
+            if (ts.isVariableDeclaration(td)) return !!(td.parent.flags & ts.NodeFlags.Const);
+            return ts.isFunctionDeclaration(td) || ts.isClassDeclaration(td) || ts.isEnumDeclaration(td);
+          }
           const d = sym.valueDeclaration;
           if (!d) return false;
           if (ts.isVariableDeclaration(d) && (d.parent.flags & ts.NodeFlags.Const)) return true;
@@ -1829,8 +1898,19 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
             let written = false;
             (function w(n) {
               if (written) return;
-              if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment && ts.isIdentifier(n.left) && n.left.text === a.text) written = true;
-              else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && ts.isIdentifier(n.operand) && n.operand.text === a.text) written = true;
+              if (ts.isIdentifier(n) && n.text === a.text) {
+                // any write position, including destructuring assignment targets and for-in/of heads
+                let c = n;
+                let p = n.parent;
+                while (p && (ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p) || ts.isParenthesizedExpression(p) || (ts.isPropertyAssignment(p) && p.initializer === c) || ts.isShorthandPropertyAssignment(p) || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.left === c && false))) {
+                  c = p;
+                  p = p.parent;
+                }
+                if (p && ts.isBinaryExpression(p) && p.left === c && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment) written = true;
+                else if (p && (ts.isForInStatement(p) || ts.isForOfStatement(p)) && p.initializer === c) written = true;
+              }
+              if (written) return;
+              if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && ts.isIdentifier(n.operand) && n.operand.text === a.text) written = true;
               ts.forEachChild(n, w);
             })(rSf);
             return !written;
@@ -1950,14 +2030,40 @@ function collectReferencedIdentifiers(nodes, sf) {
   return refs;
 }
 
+// Offset where new imports may be inserted: after BOM, shebang line and the directive prologue ('use client', 'use strict', ...).
+function headerInsertOffset(text) {
+  let off = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  if (text.startsWith('#!', off)) {
+    const nl = text.indexOf('\n', off);
+    if (nl === -1) return text.length;
+    off = nl + 1;
+  }
+  try {
+    const sf = ts.createSourceFile('x.ts', text, ts.ScriptTarget.ESNext, true);
+    let last = -1;
+    for (const st of sf.statements) {
+      if (ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)) last = st.getEnd();
+      else break;
+    }
+    if (last >= 0) {
+      let e = last;
+      if (text[e] === '\r') e++;
+      if (text[e] === '\n') e++;
+      else if (e === text.length) return -e; // no trailing newline
+      off = Math.max(off, e);
+    }
+  } catch {
+    // keep off
+  }
+  return off;
+}
+
 function prependAfterShebang(text, header) {
   if (!header) return text;
-  if (text.startsWith('#!')) {
-    const nl = text.indexOf('\n');
-    if (nl === -1) return text + '\n' + header;
-    return text.slice(0, nl + 1) + header + text.slice(nl + 1);
-  }
-  return header + text;
+  let off = headerInsertOffset(text);
+  if (off < 0) return text + '\n' + header;
+  if (off > 0 && off === text.length && !text.endsWith('\n')) return text + '\n' + header;
+  return text.slice(0, off) + header + text.slice(off);
 }
 
 export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {}) {
@@ -2056,7 +2162,10 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
         const resolvedVp = resolveRelativeVPath(toVPath(fromRel), imp.spec, (c) => vfsLookup.has(c));
         if (resolvedVp) {
           const targetRel = fromVPath(resolvedVp);
-          if (targetRel === toRel) continue; // already lives in destination file!
+          if (targetRel === toRel) {
+            if (imp.kind === 'named' && imp.importedName === imp.localName) continue; // already lives in destination file!
+            throw new Error(`@move cannot safely move ${symbolName}: it uses "${imp.localName}", an aliased/default/namespace import of the destination file ${toRel}. Rewrite it as a plain named import first.`);
+          }
           newSpec = computeModuleSpecifier(toRel, targetRel, extStyle);
         }
       }
@@ -2104,11 +2213,16 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
     if (!editsByFile.has(rel)) editsByFile.set(rel, []);
-    if (start === 0 && end === 0 && typeof filesMap[rel] === 'string' && filesMap[rel].startsWith('#!')) {
-      // keep the shebang as the very first line
-      const nl = filesMap[rel].indexOf('\n');
-      start = end = nl === -1 ? filesMap[rel].length : nl + 1;
-      if (nl === -1) newText = '\n' + newText;
+    if (start === 0 && end === 0 && typeof filesMap[rel] === 'string') {
+      // keep BOM, shebang and directive prologue ('use client') as the very first lines
+      const off = headerInsertOffset(filesMap[rel]);
+      if (off < 0) {
+        start = end = filesMap[rel].length;
+        newText = '\n' + newText;
+      } else if (off > 0) {
+        start = end = off;
+        if (off === filesMap[rel].length && !filesMap[rel].endsWith('\n')) newText = '\n' + newText;
+      }
     }
     editsByFile.get(rel).push({ start, end, newText });
   };
@@ -2367,8 +2481,11 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
           break;
         }
         if (m.name && getMemberNameText(m.name, sf) === memberName) {
-          start = m.getStart(sf);
-          end = m.getEnd();
+          // Overloaded member: the replacement targets the implementation (the one with a body), not the first signature.
+          const same = st.members.filter((x) => x.name && getMemberNameText(x.name, sf) === memberName);
+          const target = same.find((x) => x.body) || same[0];
+          start = target.getStart(sf);
+          end = target.getEnd();
           break;
         }
       }
@@ -2424,7 +2541,12 @@ function parseAddParamLine(line) {
 }
 
 export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = null) {
-  const text = rawText.replace(/^```\w*\n?|```\s*$/gm, '').trim();
+  // Strip only an OUTER markdown fence around the whole op text; fences inside <<< >>> bodies (template literals) stay intact.
+  let text = rawText.trim();
+  {
+    const fm = text.match(/^```[\w-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/);
+    if (fm) text = fm[1].trim();
+  }
   let cur = { ...filesMap };
   const executedOps = [];
 
@@ -2710,7 +2832,11 @@ function finalizeHunk(lines) {
 // Persistent Transaction Journal & Conflict-Safe Undo
 // ============================================================================
 export function getJournalFile(absRoot, policy) {
-  return resolve(absRoot, policy.journalPath || '.tsop/journal.jsonl');
+  const root = resolve(absRoot);
+  const jf = resolve(root, policy.journalPath || '.tsop/journal.jsonl');
+  const rel = relative(root, jf);
+  if (rel.startsWith('..') || isAbsolute(rel)) throw new Error(`journalPath "${policy.journalPath}" escapes the project root.`);
+  return jf;
 }
 
 export function readJournalEntries(journalFile) {
@@ -2989,7 +3115,7 @@ export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
   const tCheck = Date.now();
 
   const diffInfo = buildUnifiedDiffAndMetrics(project.files, afterFiles, opsText);
-  const policyEval = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles);
+  const policyEval = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles, subDir ? relative(resolve(rootDir), resolveContainedSubDir(rootDir, subDir)) : '');
 
   if (!policyEval.ok) {
     // Restore session back to disk state
@@ -3648,7 +3774,12 @@ export function verifyReceipt(rootDir, opts = {}) {
     };
   }
 
-  const scanRoot = receipt.subDir ? resolve(absRoot, receipt.subDir) : absRoot;
+  let scanRoot;
+  try {
+    scanRoot = resolveContainedSubDir(absRoot, receipt.subDir, 'receipt.subDir');
+  } catch (e) {
+    return { ok: false, status: 'INVALID', txId: receipt.txId, signatureStatus, error: e.message };
+  }
   const fileResults = [];
   const drifts = [];
 

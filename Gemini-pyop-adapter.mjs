@@ -17,6 +17,7 @@ import {
   sha256,
   loadPolicy,
   evaluatePolicy,
+  resolveContainedSubDir,
   buildUnifiedDiffAndMetrics,
   getJournalFile,
   appendJournalEntry,
@@ -53,7 +54,7 @@ export function detectPythonBinary() {
 
 export function loadPythonProjectFromDisk(rootDir, opts = {}) {
   const absRoot = resolve(rootDir);
-  const scanRoot = opts.subDir ? resolve(absRoot, opts.subDir) : absRoot;
+  const scanRoot = resolveContainedSubDir(absRoot, opts.subDir);
   if (!existsSync(scanRoot)) throw new Error(`Directory not found: ${scanRoot}`);
 
   const files = {};
@@ -77,6 +78,41 @@ export function loadPythonProjectFromDisk(rootDir, opts = {}) {
   return { absRoot, scanRoot, files, lineEndings };
 }
 
+// Parses `@addparam <file> <symbol> (<decl with nested parens>) [call:<expr>]` with balanced parentheses/quotes.
+function parsePyAddParamLine(line) {
+  const head = line.match(/^@addparam\s+(\S+)\s+(\S+)\s+\(/);
+  if (!head) return null;
+  const open = head[0].length - 1;
+  let depth = 0;
+  let q = null;
+  let end = -1;
+  for (let k = open; k < line.length; k++) {
+    const c = line[k];
+    if (q) {
+      if (c === '\\') k++;
+      else if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") q = c;
+    else if (c === '(') depth++;
+    else if (c === ')') {
+      depth--;
+      if (depth === 0) {
+        end = k;
+        break;
+      }
+    }
+  }
+  if (end < 0) return null;
+  const decl = line.slice(open + 1, end).trim();
+  if (!decl) return null;
+  const rest = line.slice(end + 1);
+  if (!rest.trim()) return [line, head[1], head[2], decl, undefined];
+  const cm = rest.match(/^\s+call:(.+)$/);
+  if (!cm) return null;
+  return [line, head[1], head[2], decl, cm[1].trim()];
+}
+
 export function parsePyOps(opsText) {
   const ops = [];
   const lines = String(opsText || '')
@@ -88,7 +124,7 @@ export function parsePyOps(opsText) {
     let m;
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
       ops.push({ op: 'rename', file: m[1].replace(/\\/g, '/'), symbol: m[2], newName: m[3] });
-    } else if ((m = line.match(/^@addparam\s+(\S+)\s+(\S+)\s+\(([^)]+)\)(?:\s+call:(.+))?$/))) {
+    } else if ((m = parsePyAddParamLine(line))) {
       ops.push({
         op: 'addparam',
         file: m[1].replace(/\\/g, '/'),
@@ -183,7 +219,7 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
 
   {
     const policy = loadPolicy(proj.absRoot);
-    const policyRes = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles);
+    const policyRes = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles, relative(proj.absRoot, proj.scanRoot));
     if (!policyRes.ok) {
       return {
         ok: false,

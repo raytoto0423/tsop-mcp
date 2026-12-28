@@ -391,15 +391,18 @@ function getGitChangedFiles(absRoot, opts = {}) {
       return { isGitRepo: true, files: [], error: `Invalid git ref: ${JSON.stringify(ref)}` };
     }
   }
+  // Paths must be relative to absRoot (monorepo sub-directory support) and unquoted (non-ASCII names): use -z + --relative.
+  const gitArgs = (args) => ['-c', 'core.quotepath=false', ...args];
+  const splitZ = (out) => String(out || '').split('\0').filter(Boolean);
   if (baseRef) {
-    const r = spawnSync('git', ['diff', '--name-only', `${baseRef}...${headRef}`], {
+    const r = spawnSync('git', gitArgs(['diff', '--name-only', '-z', '--relative', `${baseRef}...${headRef}`, '--', '.']), {
       cwd: absRoot,
       encoding: 'utf8',
       timeout: 10000,
     });
     if (r.status !== 0) {
       // Fallback to two-dot diff if merge-base doesn't exist
-      const r2 = spawnSync('git', ['diff', '--name-only', `${baseRef}..${headRef}`], {
+      const r2 = spawnSync('git', gitArgs(['diff', '--name-only', '-z', '--relative', `${baseRef}..${headRef}`, '--', '.']), {
         cwd: absRoot,
         encoding: 'utf8',
         timeout: 10000,
@@ -407,13 +410,15 @@ function getGitChangedFiles(absRoot, opts = {}) {
       if (r2.status !== 0) {
         return { isGitRepo: true, files: [], error: (r2.stderr || r.stderr || 'git diff failed').trim() };
       }
-      for (const l of (r2.stdout || '').split(/\r?\n/).filter(Boolean)) changedSet.add(normalizeRel(l));
+      for (const l of splitZ(r2.stdout)) changedSet.add(normalizeRel(l));
     } else {
-      for (const l of (r.stdout || '').split(/\r?\n/).filter(Boolean)) changedSet.add(normalizeRel(l));
+      for (const l of splitZ(r.stdout)) changedSet.add(normalizeRel(l));
     }
   } else {
     // Working tree audit: staged + unstaged + untracked
-    const r = spawnSync('git', ['status', '--porcelain', '-uall'], {
+    const pre = spawnSync('git', ['rev-parse', '--show-prefix'], { cwd: absRoot, encoding: 'utf8', timeout: 5000 });
+    const prefix = normalizeRel((pre.stdout || '').trim());
+    const r = spawnSync('git', gitArgs(['status', '--porcelain', '-z', '-uall', '--', '.']), {
       cwd: absRoot,
       encoding: 'utf8',
       timeout: 10000,
@@ -421,12 +426,17 @@ function getGitChangedFiles(absRoot, opts = {}) {
     if (r.status !== 0) {
       return { isGitRepo: true, files: [], error: (r.stderr || 'git status failed').trim() };
     }
-    for (const rawLine of (r.stdout || '').split(/\r?\n/)) {
-      if (!rawLine || rawLine.length < 4) continue;
-      let pathPart = rawLine.slice(3).trim();
-      if (pathPart.includes(' -> ')) pathPart = pathPart.split(' -> ').pop().trim();
-      if (pathPart.startsWith('"') && pathPart.endsWith('"')) pathPart = pathPart.slice(1, -1);
-      changedSet.add(normalizeRel(pathPart));
+    const entries = splitZ(r.stdout);
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i];
+      if (ent.length < 4) continue;
+      const xy = ent.slice(0, 2);
+      const pathPart = ent.slice(3);
+      // Renames/copies carry the ORIGINAL path as the next NUL-separated record.
+      if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') i++;
+      let rel = normalizeRel(pathPart);
+      if (prefix && rel.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')) rel = rel.slice(prefix.length + (prefix.endsWith('/') ? 0 : 1));
+      changedSet.add(rel);
     }
   }
 
@@ -479,6 +489,8 @@ export function auditGitPr(rootDir, opts = {}) {
       r.status === 'INVALID_SIGNATURE' ||
       r.status === 'KEY_REVOKED' ||
       r.status === 'UNDONE' ||
+      r.status === 'INVALID' ||
+      r.status === 'INVALID_JSON' ||
       r.status === 'TYPECHECK_FAILED';
 
     for (const rel of parsed.changedFiles || []) {
@@ -554,7 +566,7 @@ export function auditGitPr(rootDir, opts = {}) {
   const coveragePct =
     codeFiles.length === 0 ? 100 : Number(((compliantCount / codeFiles.length) * 100).toFixed(1));
   const revokedOrBadReceipts = (batch.results || []).filter(
-    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE'
+    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID'
   );
 
   const policyPassed =
@@ -615,6 +627,9 @@ export function installGitHook(rootDir, opts = {}) {
   const hooksDir = join(absRoot, '.git', 'hooks');
   if (!existsSync(hooksDir)) {
     return { ok: false, error: `Git hooks directory not found: ${hooksDir} (initialize git first)` };
+  }
+  if (typeof hook !== 'string' || !/^[A-Za-z0-9_-]+$/.test(hook)) {
+    return { ok: false, error: `Invalid git hook name: ${JSON.stringify(hook)}` };
   }
   const hookPath = join(hooksDir, hook);
   if (existsSync(hookPath) && !force) {
