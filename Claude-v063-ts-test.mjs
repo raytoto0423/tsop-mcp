@@ -129,5 +129,11 @@ t('V8-50 tsop_signature treats whitespace-only callArg as omitted', (m) => {
   assert.equal(mcp('tsop_signature', { projectDir: d, file: 'a.ts', funcName: 'f', action: 'add', paramDecl: 'b: number = 1', callArg: '   ', dryRun: true })?.ok, true);
 });
 
+t('V8-51 @reorderparam keeps destructured parameter whole (top-level comma split)', () => {
+  const r = applyTsOpsInMemory({ 'a.ts': 'export function f({ x, y }: { x: number; y: number }, z: number): number { return x + y + z; }\n', 'main.ts': "import { f } from './a';\nexport const r = f({ x: 1, y: 2 }, 3);\n" }, '@reorderparam a.ts f z, { x, y }');
+  assert.ok(r.afterFiles['a.ts'].includes('f(z: number, { x, y }'));
+  assert.ok(r.afterFiles['main.ts'].includes('f(3, { x: 1, y: 2 })'));
+});
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

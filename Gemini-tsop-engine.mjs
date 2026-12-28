@@ -2025,13 +2025,22 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
 
   const impl = decls.find((d) => d.body) || decls[0];
   const implReal = realParams(impl);
-  const oldNames = implReal.map((p) => p.name.getText(sf).replace(/^\.\.\./, ''));
-  const wanted = Array.isArray(newOrderList)
-    ? newOrderList.map((x) => x.trim()).filter(Boolean)
-    : String(newOrderList)
-        .split(',')
-        .map((x) => x.trim())
-        .filter(Boolean);
+  const normParam = (x) => String(x).replace(/\s+/g, ' ').replace(/\s*([{}\[\],:])\s*/g, '$1').trim();
+  const oldNames = implReal.map((p) => normParam(p.name.getText(sf).replace(/^\.\.\./, '')));
+  // Split only on top-level commas so destructured parameters like `{ x, y }` stay whole.
+  const splitTop = (str) => {
+    const out = [];
+    let depth = 0;
+    let cur = '';
+    for (const ch of String(str)) {
+      if ('{[('.includes(ch)) depth++;
+      else if ('}])'.includes(ch)) depth--;
+      if (ch === ',' && depth === 0) { out.push(cur); cur = ''; } else cur += ch;
+    }
+    out.push(cur);
+    return out;
+  };
+  const wanted = (Array.isArray(newOrderList) ? newOrderList : splitTop(newOrderList)).map(normParam).filter(Boolean);
 
   if (wanted.length !== oldNames.length) {
     throw new Error(`@reorderparam length mismatch for ${funcName}: expected [${oldNames.join(', ')}], got [${wanted.join(', ')}]`);
