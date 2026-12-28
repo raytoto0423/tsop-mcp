@@ -162,7 +162,7 @@ function segToRegex(seg) {
 
 // Linear-time segment glob matcher (memoized DP; no catastrophic backtracking on `**/**/...`).
 export function globMatch(pattern, path) {
-  const pat = String(pattern).replace(/\\/g, '/').split('/').filter((x, i, arr) => !(x === '' && i > 0 && i < arr.length - 1));
+  const pat = String(pattern).replace(/\\/g, '/').split('/').filter((x, i, arr) => !(x === '' && i > 0 && i < arr.length - 1) && x !== '.');
   const segs = String(path).replace(/\\/g, '/').split('/').filter((x) => x !== '' && x !== '.');
   // collapse consecutive ** segments
   const P = [];
@@ -210,6 +210,21 @@ export function containUserPath(absRoot, p, label, allowExternal = false) {
   return full;
 }
 
+function addedTextHasAnyKeyword(text) {
+  if (!text || !/\bany\b/.test(text)) return false;
+  try {
+    const sf = ts.createSourceFile('policy-added.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+    let hit = false;
+    const walk = (n) => {
+      if (hit) return;
+      if (n.kind === ts.SyntaxKind.AnyKeyword) { hit = true; return; }
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    return hit;
+  } catch { return false; }
+}
+
 export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') {
   const violations = [];
   if (typeof policy.maxChangedFiles === 'number' && changedFiles.length > policy.maxChangedFiles) {
@@ -233,11 +248,14 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
       .split('\n')
       .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
       .map((l) => l.slice(1));
+    // AST-based detection of `any` type keywords (handles comments, multi-line annotations, tuples, generics).
+    const anyAstHit = policy.forbidExplicitAny && addedTextHasAnyKeyword(addedLines.join('\n'));
+    if (anyAstHit) violations.push('Policy forbidExplicitAny blocked added code: explicit `any` type keyword found.');
     for (const line of addedLines) {
       if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(line)) {
         violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
       }
-      if (policy.forbidExplicitAny && /(:\s*any\b|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(line)) {
+      if (policy.forbidExplicitAny && !anyAstHit && /(:\s*any\b|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(line)) {
         violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
       }
     }
@@ -1368,6 +1386,11 @@ function findFunctionTargets(sf, funcName) {
           if (ts.isConstructorDeclaration(m)) decls.push(m);
         }
       } else {
+        const sameName = st.members.filter((m) => ts.isMethodDeclaration(m) && m.name && getMemberNameText(m.name, sf) === memberName);
+        const isStat = (m) => (ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static) !== 0;
+        if (sameName.some(isStat) && sameName.some((m) => !isStat(m))) {
+          throw new Error(`${funcName} is ambiguous: ${topName} declares both a static and an instance method named "${memberName}". Rename one first; refusing to guess which call sites belong to which.`);
+        }
         for (const m of st.members) {
           if (ts.isMethodDeclaration(m) && m.name && getMemberNameText(m.name, sf) === memberName) {
             decls.push(m);
@@ -1531,7 +1554,8 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
           if ((ts.isClassDeclaration(n) || ts.isClassExpression(n) || ts.isInterfaceDeclaration(n)) && n !== container) {
             const dSym = symOf(n);
             const related = (dSym && cAnc.has(dSym)) || (cSym && ancestors(n).has(cSym));
-            if (related && n.members.some((m) => memberNameOf(m) === newName)) {
+            const isParamProp = (p) => ts.isIdentifier(p.name) && p.name.text === newName && (ts.getCombinedModifierFlags(p) & (ts.ModifierFlags.Public | ts.ModifierFlags.Private | ts.ModifierFlags.Protected | ts.ModifierFlags.Readonly)) !== 0;
+            if (related && n.members.some((m) => memberNameOf(m) === newName || (ts.isConstructorDeclaration(m) && m.parameters.some(isParamProp)))) {
               throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: related class ${n.name ? n.name.text : '(anonymous)'} already has a member ${newName} (it would override or be overridden).`);
             }
           }
@@ -1711,6 +1735,25 @@ function deepestNodeAt(sf, pos) {
   return best;
 }
 
+// Evaluation that runs user code without a visible call: computed property keys, object/array spread.
+function hasHiddenEvaluation(node) {
+  let hit = false;
+  const isFn = (n) => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n);
+  const nonConstKey = (cp) => !isLiteralish(cp.expression);
+  const visit = (n) => {
+    if (hit) return;
+    if (ts.isComputedPropertyName(n) && nonConstKey(n)) { hit = true; return; }
+    if (ts.isSpreadAssignment(n) || ts.isSpreadElement(n)) { hit = true; return; }
+    if (isFn(n)) {
+      if (n.name && ts.isComputedPropertyName(n.name) && nonConstKey(n.name)) hit = true;
+      return;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(node);
+  return hit;
+}
+
 export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = {}, session = null) {
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
@@ -1786,7 +1829,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
       if (args.slice(0, paramIdx + 1).some((x) => ts.isSpreadElement(x))) throw new Error(`@dropparam cannot safely drop with a spread argument in ${rRel}`);
       if (paramIdx >= args.length) continue;
       const a = args[paramIdx];
-      if (hasEffect(a) || mayRunUserCode(a)) throw new Error(`@dropparam cannot drop: the argument may have side effects (call, getter, coercion) at a call in ${rRel}. Hoist it into a variable first.`);
+      if (hasEffect(a) || mayRunUserCode(a) || hasHiddenEvaluation(a)) throw new Error(`@dropparam cannot drop: the argument may have side effects (call, getter, coercion) at a call in ${rRel}. Hoist it into a variable first.`);
       if (args.length === 1) {
         addEdit(rRel, a.getStart(rSf), args.hasTrailingComma ? args.end : a.getEnd(), '');
       } else if (paramIdx === args.length - 1) {
@@ -1932,6 +1975,8 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
           }
           const d = sym.valueDeclaration;
           if (!d) return false;
+          // Ambient / lib globals (`var name` from lib.dom, `declare var x`) can be mutated from anywhere (globalThis).
+          if (d.getSourceFile().isDeclarationFile) return false;
           if (ts.isVariableDeclaration(d) && (d.parent.flags & ts.NodeFlags.Const)) return true;
           if (ts.isParameter(d) || ts.isVariableDeclaration(d)) {
             // local let/var/param: stable only when nothing in this file ever assigns to that name
@@ -2076,6 +2121,84 @@ function collectReferencedIdentifiers(nodes, sf) {
   return refs;
 }
 
+function bindingNamesOf(nameNode, out) {
+  if (!nameNode) return out;
+  if (ts.isIdentifier(nameNode)) out.add(nameNode.text);
+  else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) if (ts.isBindingElement(el)) bindingNamesOf(el.name, out);
+  }
+  return out;
+}
+
+// Names that appear in `nodes` as references NOT bound by a declaration inside the same code (scope-aware).
+function collectFreeIdentifierNames(nodes) {
+  const free = new Set();
+  const declCache = new Map();
+  const isFnLike = (n) => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n);
+  const addStmtDecls = (stmts, out, lexicalOnly) => {
+    for (const st of stmts) {
+      if (ts.isVariableStatement(st)) {
+        const isVar = !(st.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const));
+        if (isVar === !lexicalOnly || !isVar) for (const d of st.declarationList.declarations) bindingNamesOf(d.name, out);
+      } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) && st.name) out.add(st.name.text);
+    }
+  };
+  const hoistVars = (node, out) => {
+    const v = (n) => {
+      if (isFnLike(n) || ts.isClassLike(n)) return;
+      if (ts.isVariableDeclarationList(n) && !(n.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const))) for (const d of n.declarations) bindingNamesOf(d.name, out);
+      ts.forEachChild(n, v);
+    };
+    ts.forEachChild(node, v);
+  };
+  const declared = (scope) => {
+    if (declCache.has(scope)) return declCache.get(scope);
+    const out = new Set();
+    if (isFnLike(scope)) {
+      for (const p of scope.parameters) bindingNamesOf(p.name, out);
+      if (ts.isFunctionExpression(scope) && scope.name) out.add(scope.name.text);
+      out.add('arguments');
+      if (scope.body) {
+        hoistVars(scope.body, out);
+        if (ts.isBlock(scope.body)) addStmtDecls(scope.body.statements, out, true);
+      }
+    } else if (ts.isBlock(scope)) addStmtDecls(scope.statements, out, true);
+    else if (ts.isCaseBlock(scope)) for (const c of scope.clauses) addStmtDecls(c.statements, out, true);
+    else if (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+      const init = scope.initializer;
+      if (init && ts.isVariableDeclarationList(init)) for (const d of init.declarations) bindingNamesOf(d.name, out);
+    } else if (ts.isCatchClause(scope)) bindingNamesOf(scope.variableDeclaration?.name, out);
+    else if (ts.isClassLike(scope) && scope.name) out.add(scope.name.text);
+    else if (ts.isTypeAliasDeclaration(scope) || ts.isInterfaceDeclaration(scope) || isFnLike(scope)) { /* type params below */ }
+    if (scope.typeParameters) for (const tp of scope.typeParameters) out.add(tp.name.text);
+    declCache.set(scope, out);
+    return out;
+  };
+  const isDeclName = (n) => {
+    const p = n.parent;
+    if (!p) return false;
+    if (ts.isPropertyAccessExpression(p) && p.name === n) return true;
+    if (ts.isQualifiedName(p) && p.right === n) return true;
+    if (ts.isBindingElement(p) && p.propertyName === n) return true;
+    if (p.name === n && (ts.isVariableDeclaration(p) || ts.isBindingElement(p) || ts.isParameter(p) || ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isClassDeclaration(p) || ts.isClassExpression(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p) || ts.isMethodDeclaration(p) || ts.isMethodSignature(p) || ts.isTypeAliasDeclaration(p) || ts.isInterfaceDeclaration(p) || ts.isEnumDeclaration(p) || ts.isEnumMember(p) || ts.isPropertyAssignment(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p) || ts.isTypeParameterDeclaration(p))) return true;
+    return false;
+  };
+  const visit = (n) => {
+    if (ts.isIdentifier(n) && !isDeclName(n)) {
+      let bound = false;
+      for (let a = n.parent; a && !bound; a = a.parent) {
+        if (isFnLike(a) || ts.isBlock(a) || ts.isCaseBlock(a) || ts.isForStatement(a) || ts.isForInStatement(a) || ts.isForOfStatement(a) || ts.isCatchClause(a) || ts.isClassLike(a) || ts.isTypeAliasDeclaration(a) || ts.isInterfaceDeclaration(a)) {
+          if (declared(a).has(n.text)) bound = true;
+        }
+      }
+      if (!bound) free.add(n.text);
+    }
+    ts.forEachChild(n, visit);
+  };
+  for (const n of nodes) visit(n);
+  return free;
+}
+
 // Offset where new imports may be inserted: after BOM, shebang line and the directive prologue ('use client', 'use strict', ...).
 function headerInsertOffset(text) {
   let off = text.charCodeAt(0) === 0xfeff ? 1 : 0;
@@ -2121,6 +2244,12 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   toRel = normRel(toRel);
   if (!filesMap[fromRel]) throw new Error(`Unknown source file: ${fromRel}`);
   if (fromRel === toRel) throw new Error(`@move source and destination are identical: ${fromRel}`);
+  if (!/\.(?:[cm]?ts|tsx)$/i.test(toRel) || /\.d\.[cm]?ts$/i.test(toRel)) {
+    throw new Error(`@move destination "${toRel}" must be a TypeScript source file (.ts/.tsx/.mts/.cts, not .d.ts).`);
+  }
+  if (toRel.split('/').some((seg) => seg === '..' || seg === '.git' || seg === '.tsop' || seg === 'node_modules')) {
+    throw new Error(`@move destination "${toRel}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
+  }
   const fromSrc = filesMap[fromRel];
   const fromSf = ts.createSourceFile(fromRel, fromSrc, ts.ScriptTarget.ESNext, true);
 
@@ -2134,10 +2263,8 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
       movedStmts.push(st);
     } else if (ts.isInterfaceDeclaration(st) && st.name.text === symbolName) {
       movedStmts.push(st);
-      isTypeOnlyMoved = true;
     } else if (ts.isTypeAliasDeclaration(st) && st.name.text === symbolName) {
       movedStmts.push(st);
-      isTypeOnlyMoved = true;
     } else if (ts.isEnumDeclaration(st) && st.name.text === symbolName) {
       movedStmts.push(st);
     } else if (ts.isVariableStatement(st)) {
@@ -2151,6 +2278,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     }
   }
   if (!movedStmts.length) throw new Error(`Symbol not found for @move: ${symbolName} in ${fromRel}`);
+  isTypeOnlyMoved = movedStmts.every((st) => ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st));
   for (const st of movedStmts) {
     if (st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) {
       throw new Error(`@move cannot safely move ${symbolName}: it is a default export of ${fromRel} (importers use default-import syntax). Convert it to a named export first.`);
@@ -2173,6 +2301,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   // 2. Analyze dependencies used by movedStmts
   const movedRefs = collectReferencedIdentifiers(movedStmts, fromSf);
   movedRefs.delete(symbolName);
+  const movedFreeNames = collectFreeIdentifierNames(movedStmts);
 
   // Map imported names in fromRel -> { spec, isTypeOnly, kind: 'named'|'default'|'ns', importedName, localName }
   const fromImports = new Map();
@@ -2206,6 +2335,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     }
   }
 
+  const importedFromDest = new Set();
   const fromDecls = collectDeclaredTopLevelNames(fromSf);
   const toImportLines = [];
   const helpersToExportInFrom = new Set();
@@ -2218,12 +2348,19 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     if (fromImports.has(refName)) {
       const imp = fromImports.get(refName);
       let newSpec = imp.spec;
+      if (!imp.spec.startsWith('.')) {
+        const aliasVp = resolveAnySpecVPath(toVPath(fromRel), imp.spec, vfsLookup, extraOpts);
+        if (aliasVp && fromVPath(aliasVp) === toRel) {
+          if (imp.kind === 'named' && imp.importedName === imp.localName) { importedFromDest.add(imp.localName); continue; } // already lives in destination file (via path alias)
+          throw new Error(`@move cannot safely move ${symbolName}: it uses "${imp.localName}", an aliased/default/namespace import of the destination file ${toRel}. Rewrite it as a plain named import first.`);
+        }
+      }
       if (imp.spec.startsWith('.')) {
         const resolvedVp = resolveRelativeVPath(toVPath(fromRel), imp.spec, (c) => vfsLookup.has(c));
         if (resolvedVp) {
           const targetRel = fromVPath(resolvedVp);
           if (targetRel === toRel) {
-            if (imp.kind === 'named' && imp.importedName === imp.localName) continue; // already lives in destination file!
+            if (imp.kind === 'named' && imp.importedName === imp.localName) { importedFromDest.add(imp.localName); continue; } // already lives in destination file!
             throw new Error(`@move cannot safely move ${symbolName}: it uses "${imp.localName}", an aliased/default/namespace import of the destination file ${toRel}. Rewrite it as a plain named import first.`);
           }
           newSpec = computeModuleSpecifier(toRel, targetRel, extStyle);
@@ -2333,15 +2470,15 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     }
   }
   for (const dn of existingToDeclared.keys()) {
-    if (movedRefs.has(dn) && fromImports.has(dn)) {
+    if (movedRefs.has(dn) && fromImports.has(dn) && !importedFromDest.has(dn)) {
       throw new Error(`@move conflict: ${toRel} already declares ${dn}, which the moved code imports from another module`);
     }
-    if (movedRefs.has(dn) && !movedLocalNames.has(dn)) {
+    if (movedRefs.has(dn) && movedFreeNames.has(dn)) {
       throw new Error(`@move conflict: ${toRel} already declares "${dn}", which the moved code references from ${fromRel} (global or helper). Moving would silently rebind it.`);
     }
   }
   for (const bn of boundInTo) {
-    if (movedRefs.has(bn) && !fromImports.has(bn) && !movedLocalNames.has(bn)) {
+    if (movedRefs.has(bn) && !fromImports.has(bn) && movedFreeNames.has(bn)) {
       throw new Error(`@move conflict: ${toRel} imports "${bn}", but the moved code uses a different "${bn}" (global or local helper of ${fromRel}). Moving would silently rebind it.`);
     }
   }
@@ -2361,7 +2498,21 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
       for (const nd of nodes) visit(nd);
       return hit;
     };
-    const originEval = evalTimeRefs(remainingStmts.filter((st) => !ts.isFunctionDeclaration(st)), new Set([symbolName]));
+    // Transitive taint: top-level functions/arrow consts in the origin that (indirectly) use the moved symbol.
+    const taintedNames = new Set([symbolName]);
+    const declNameOf = (st) => ts.isFunctionDeclaration(st) && st.name ? st.name.text
+      : ts.isClassDeclaration(st) && st.name ? st.name.text
+      : ts.isVariableStatement(st) && st.declarationList.declarations.length === 1 && ts.isIdentifier(st.declarationList.declarations[0].name) ? st.declarationList.declarations[0].name.text : null;
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const st of remainingStmts) {
+        const nm = declNameOf(st);
+        if (!nm || taintedNames.has(nm)) continue;
+        const refs = collectReferencedIdentifiers([st], fromSf);
+        if ([...taintedNames].some((t) => refs.has(t))) { taintedNames.add(nm); changed = true; }
+      }
+    }
+    const originEval = evalTimeRefs(remainingStmts.filter((st) => !ts.isFunctionDeclaration(st)), taintedNames);
     const movedEval = evalTimeRefs(movedStmts.filter((st) => !ts.isFunctionDeclaration(st)), helpersToExportInFrom);
     if (originEval.size || movedEval.size) {
       throw new Error(`@move cannot safely move ${symbolName}: it would create a circular import between ${fromRel} and ${toRel} that is evaluated at module load time (${[...originEval, ...movedEval].join(', ')}). Move the shared helpers first or break the cycle.`);
@@ -2438,6 +2589,9 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
           else kept.push(el);
         }
         if (!matched.length) continue;
+        if (rel === toRel && matched.some((el) => el.propertyName && el.propertyName.text !== el.name.text)) {
+          throw new Error(`@move cannot safely move ${symbolName}: ${toRel} imports it under an alias ("${matched[0].name.text}"). Rewrite it as a plain named import first.`);
+        }
 
         const isWholeType = !!st.importClause.isTypeOnly;
         const localExt = spec.endsWith('.js') ? '.js' : spec.endsWith('.ts') ? '.ts' : extStyle;
@@ -2469,6 +2623,9 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
         const localExt = spec.endsWith('.js') ? '.js' : spec.endsWith('.ts') ? '.ts' : extStyle;
         const newSpec = computeModuleSpecifier(rel, toRel, localExt);
 
+        if (st.exportClause && ts.isNamespaceExport(st.exportClause)) {
+          throw new Error(`@move cannot safely move ${symbolName}: ${rel} re-exports ${fromRel} as a namespace (\`export * as ${st.exportClause.name.text}\`), so the moved symbol would silently disappear from that namespace.`);
+        }
         if (!st.exportClause) {
           // `export * from './fromFile'` barrel! Add explicit re-export from toRel so public API doesn't break
           const alreadyExposed = sf.statements.some((o) => {
@@ -2572,8 +2729,10 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
       }
       for (const m of st.members) {
         if (memberName === 'constructor' && ts.isConstructorDeclaration(m)) {
-          start = m.getStart(sf);
-          end = m.getEnd();
+          // Overloaded constructor: the replacement targets the implementation (the one with a body), not the first signature.
+          const impl = st.members.find((x) => ts.isConstructorDeclaration(x) && x.body) || m;
+          start = impl.getStart(sf);
+          end = impl.getEnd();
           break;
         }
         if (m.name && getMemberNameText(m.name, sf) === memberName) {
@@ -2642,6 +2801,22 @@ function parseAddParamLine(line) {
     const c = line[k];
     if (q) { if (c === '\\') k++; else if (c === q) q = null; continue; }
     if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '/' && depth > 0 && line[k + 1] !== '/' && line[k + 1] !== '*') {
+      // Regex literal (after `=`, `(`, `,`, `:` or `?`): skip it, including character classes.
+      let b = k - 1;
+      while (b >= 0 && /\s/.test(line[b])) b--;
+      if (b >= 0 && /[=(,:?!&|]/.test(line[b])) {
+        let j = k + 1, inClass = false, closed = false;
+        for (; j < line.length; j++) {
+          const d = line[j];
+          if (d === '\\') { j++; continue; }
+          if (inClass) { if (d === ']') inClass = false; continue; }
+          if (d === '[') inClass = true;
+          else if (d === '/') { closed = true; break; }
+        }
+        if (closed) { k = j; while (/[a-z]/i.test(line[k + 1] || '')) k++; continue; }
+      }
+    }
     if (c === '(') depth++;
     else if (c === ')') { depth--; if (depth === 0) { end = k; break; } }
   }
@@ -3501,13 +3676,21 @@ export function loadTrustStore(rootDir) {
   if (!existsSync(storePath)) {
     return { schema: 'op-trust-store/v1', keys: [] };
   }
+  // Fail closed: a malformed trust store must never be treated as "no revocations".
+  let parsed;
   try {
-    const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
-    if (parsed && Array.isArray(parsed.keys)) return parsed;
-  } catch {
-    // ignore malformed trust store
+    parsed = JSON.parse(readFileSync(storePath, 'utf8'));
+  } catch (e) {
+    const err = new Error(`Trust store ${storePath} is unreadable or malformed (${e.message}); refusing to continue.`);
+    err.code = 'TRUST_STORE_INVALID';
+    throw err;
   }
-  return { schema: 'op-trust-store/v1', keys: [] };
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.keys)) {
+    const err = new Error(`Trust store ${storePath} has an invalid structure (expected { keys: [] }); refusing to continue.`);
+    err.code = 'TRUST_STORE_INVALID';
+    throw err;
+  }
+  return parsed;
 }
 
 export function registerTrustedKey(rootDir, opts = {}) {
@@ -3788,6 +3971,12 @@ export function verifyReceipt(rootDir, opts = {}) {
     };
   }
 
+  if ((signature || requireSignature) && existsSync(getTrustStorePath(absRoot))) {
+    try { loadTrustStore(absRoot); } catch (e) {
+      return { ok: false, status: 'INVALID_SIGNATURE', txId: receipt.txId || null, receiptHash, signatureStatus: 'UNCHECKED', error: e.message };
+    }
+  }
+
   // Ed25519 cryptographic signature check (supports Org Multi-Key Trust Store + key revocation)
   let resolvedPubPem = publicKeyPem || null;
   let signerMeta = null;
@@ -3968,7 +4157,15 @@ export function verifyReceipt(rootDir, opts = {}) {
       fileResults.push({ file: rel, ok: false, reason: 'missing_on_disk' });
       continue;
     }
-    const curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+    let curNorm;
+    try {
+      if (!statSync(full).isFile()) throw new Error('not a regular file');
+      curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+    } catch {
+      drifts.push({ file: rel, reason: 'not_a_file' });
+      fileResults.push({ file: rel, ok: false, reason: 'not_a_file' });
+      continue;
+    }
     const actualFileHash = sha256(curNorm);
     if (!expectedFileHash) {
       drifts.push({ file: rel, reason: 'missing_expected_hash' });
@@ -3997,8 +4194,10 @@ export function verifyReceipt(rootDir, opts = {}) {
 
   const hashOk = drifts.length === 0;
   const tcOk = !typecheckResult || typecheckResult.ok;
-  const ok = hashOk && tcOk;
-  const status = !hashOk ? 'DRIFT_DETECTED' : !tcOk ? 'TYPECHECK_FAILED' : 'VERIFIED';
+  // A receipt that itself records a failed compiler check (newTypeErrors > 0) is never VERIFIED.
+  const recordedFail = receipt.compilerCheck && receipt.compilerCheck.passed === false;
+  const ok = hashOk && tcOk && !recordedFail;
+  const status = !hashOk ? 'DRIFT_DETECTED' : !tcOk ? 'TYPECHECK_FAILED' : recordedFail ? 'COMPILER_CHECK_FAILED' : 'VERIFIED';
 
   return {
     ok,
@@ -4019,6 +4218,8 @@ export function verifyReceipt(rootDir, opts = {}) {
         ? `VERIFIED (${signatureStatus}): Receipt ${receipt.txId} (${receiptHash.slice(0, 12)}) matches all ${fileResults.length} file(s) on disk.`
         : status === 'DRIFT_DETECTED'
         ? `DRIFT_DETECTED: ${drifts.length} of ${fileResults.length} file(s) changed since transaction ${receipt.txId}.`
+        : status === 'COMPILER_CHECK_FAILED'
+        ? `COMPILER_CHECK_FAILED: receipt ${receipt.txId} recorded ${receipt.compilerCheck?.newTypeErrors ?? '?'} new type error(s) when it was created.`
         : `TYPECHECK_FAILED: ${typecheckResult.errorCount} TypeScript diagnostic(s) exceed baseline (${typecheckResult.baselineErrors}).`,
   };
 }
@@ -4083,7 +4284,7 @@ export function verifyAllReceipts(rootDir, opts = {}) {
       parsed = JSON.parse(readFileSync(fp, 'utf8'));
     } catch (e) {
       failedCount++;
-      results.push({ file: fp, ok: false, status: 'INVALID_JSON', error: e.message });
+      results.push({ file: relative(absRoot, fp).replace(/\\/g, '/'), ok: false, status: 'INVALID_JSON', error: e.message });
       continue;
     }
 

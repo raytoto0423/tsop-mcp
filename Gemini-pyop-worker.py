@@ -7,6 +7,7 @@ import ast
 import os
 import io
 import json
+import re
 import sys
 import tokenize
 
@@ -207,6 +208,43 @@ def class_descendants(files, cls_name):
                 changed = True
     found.discard(cls_name)
     return found
+
+
+def _override_owners(files, descendants, name):
+    """Descendant classes (project-wide) that define their own `name` (an override the rename/addparam would not follow)."""
+    out = []
+    for rel0, src0 in files.items():
+        for cn in ast.walk(ast.parse(src0, filename=rel0)):
+            if isinstance(cn, ast.ClassDef) and cn.name in descendants:
+                if any(isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef)) and it.name == name for it in cn.body):
+                    out.append("{}:{}".format(rel0, cn.name))
+    return out
+
+
+def _is_dunder(n):
+    return len(n) > 4 and n.startswith("__") and n.endswith("__")
+
+
+def _plain_import_modules(expr, parents):
+    """Names bound by plain `import x` (non-project modules) in the file containing expr."""
+    root = expr
+    while parents.get(root) is not None:
+        root = parents[root]
+    names = set()
+    for n in ast.walk(root):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname or True:
+                    mod = a.name
+                    if mod in _ALL_MODULES or any(m.endswith("." + mod) for m in _ALL_MODULES):
+                        continue
+                    names.add(a.asname or a.name.split(".")[0])
+    return names
+
+
+def _param_name(param_decl):
+    m = re.match(r"\s*\*{0,2}\s*([A-Za-z_][A-Za-z0-9_]*)", param_decl or "")
+    return m.group(1) if m else None
 
 
 def _builtin_method_names():
@@ -526,6 +564,8 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
         return "target"
     if name in project_classes:
         return "other"
+    if name in _plain_import_modules(expr, parents) and name not in ("self", "cls"):
+        return "other"
     if name in ("self", "cls"):
         enc = _enclosing(expr, parents, (ast.ClassDef,))
         if enc is None:
@@ -628,6 +668,11 @@ def op_rename(files, target_file, symbol, new_name):
         _TARGET_NAMES.update(descendants)
         project_classes -= descendants
         other_owners = [o for o in other_owners if o not in descendants]
+        if _is_dunder(new_name) or _is_dunder(method_name):
+            raise ValueError("Cannot rename {}.{} -> {}: dunder/special method names change protocol behaviour; rename manually.".format(cls_name, method_name, new_name))
+        ov = _override_owners(files, descendants, method_name)
+        if ov:
+            raise ValueError("Cannot rename {}.{}: it is overridden in {} (the override would no longer match). Rename the overrides manually first.".format(cls_name, method_name, ", ".join(ov)))
         for item in found_cls.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == new_name:
                 raise ValueError("Cannot rename {}.{} -> {}: the class already defines a member named '{}'.".format(cls_name, method_name, new_name, new_name))
@@ -706,6 +751,8 @@ def op_rename(files, target_file, symbol, new_name):
 
         for node in from_nodes:
             for alias in node.names:
+                if alias.name == "*" and rel != target_file:
+                    raise ValueError("Cannot safely rename '{}': {} uses 'from {} import *', so its uses of the name cannot be tracked.".format(symbol, rel, node.module or "."))
                 if alias.name == symbol:
                     tok = find_import_name_token(tokens, node, symbol)
                     if tok:
@@ -860,6 +907,17 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
     if do_calls and (ta.vararg is not None or len(ta.kwonlyargs) > 0):
         raise ValueError("Cannot @addparam with a call argument to '{}': it has *{} / keyword-only parameters, so a new parameter would be keyword-only and a positional call argument would bind wrongly. Use call:_ and update callers manually.".format(func_spec, ta.vararg.arg if ta.vararg else "..."))
 
+    new_pname = _param_name(param_decl)
+    if new_pname:
+        body_names = set()
+        for st in target_func.body:
+            body_names |= names_in_tree(st)
+        for dec in target_func.decorator_list:
+            body_names |= names_in_tree(dec)
+        if new_pname in body_names or new_pname in [a.arg for a in ta.args + ta.kwonlyargs + list(getattr(ta, "posonlyargs", []))]:
+            raise ValueError("Cannot @addparam '{}' to '{}': the name is already used inside the function (would shadow a global/outer binding or collide with an existing parameter).".format(new_pname, func_spec))
+    n_positional = len(ta.args) + len(getattr(ta, "posonlyargs", []))
+
     project_classes = set()
     other_owners = []
     if is_member:
@@ -872,6 +930,9 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                             other_owners.append(cn.name)
         project_classes.discard(cls_name)
         descendants = class_descendants(files, cls_name)
+        ov = _override_owners(files, descendants, func_name)
+        if ov:
+            raise ValueError("Cannot @addparam to {}: it is overridden in {} (the overrides would no longer accept the new argument). Update the overrides manually first.".format(func_spec, ", ".join(ov)))
         _TARGET_NAMES.update(descendants)
         project_classes -= descendants
         other_owners = [o for o in other_owners if o not in descendants]
@@ -919,13 +980,25 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                 for dn in direct_names:
                     shadowed |= shadowed_name_ids(tree, dn)
 
+            call_funcs = set(id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call))
             for node in ast.walk(tree):
+                if not is_member and isinstance(node, ast.Name) and node.id in direct_names and isinstance(node.ctx, ast.Load) and id(node) not in shadowed and id(node) not in call_funcs:
+                    raise ValueError("Cannot @addparam with a call argument: '{}' is referenced as a value (callback/decorator/assignment) at {}:{}; update that use manually or use call:_.".format(func_name, rel, node.lineno))
+                if not is_member and isinstance(node, ast.Attribute) and node.attr == func_name and dotted_name(node.value) in module_aliases and id(node) not in call_funcs:
+                    raise ValueError("Cannot @addparam with a call argument: '{}' is referenced as a value at {}:{}; update that use manually or use call:_.".format(func_name, rel, node.lineno))
+                if is_member and isinstance(node, ast.Attribute) and node.attr == func_name and id(node) not in call_funcs and isinstance(node.ctx, ast.Load):
+                    if classify_receiver(node.value, parents, project_classes, cls_name, rel == target_file) != "other":
+                        raise ValueError("Cannot @addparam with a call argument: '{}.{}' is referenced as a value at {}:{}; update that use manually or use call:_.".format(cls_name, func_name, rel, node.lineno))
                 if not isinstance(node, ast.Call):
                     continue
                 matched = False
                 if is_member:
                     if isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
                         kind = classify_receiver(node.func.value, parents, project_classes, cls_name, rel == target_file)
+                        if kind == "unknown" and func_name in _BUILTIN_METHOD_NAMES:
+                            raise ValueError(
+                                "Ambiguous method call: '{}.{}' at {}:{} cannot be told apart from a built-in/stdlib method of the same name (receiver type unknown). Add a type annotation or edit manually.".format(
+                                    cls_name, func_name, rel, node.lineno))
                         if kind == "unknown" and other_owners:
                             raise ValueError(
                                 "Ambiguous method call: '{}.{}' at {}:{} cannot be told apart from {}.{} (receiver type unknown). Add a type annotation or edit manually.".format(
@@ -946,7 +1019,12 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                     close_tok = find_call_close_paren(tokens, node, lines=lines)
                     if close_tok is not None:
                         has_call_args = (len(node.args) + len(node.keywords)) > 0
-                        ins = (", " if (has_call_args and not prev_is_comma(tokens, close_tok)) else "") + call_arg
+                        need_pos = n_positional
+                        if is_member and not (isinstance(node.func.value, ast.Name) and node.func.value.id in (_TARGET_NAMES | {cls_name})):
+                            need_pos = max(0, n_positional - 1)
+                        use_kw = bool(new_pname) and (len(node.keywords) > 0 or len(node.args) < need_pos)
+                        carg = ("{}={}".format(new_pname, call_arg) if use_kw and not re.match(r"\s*" + re.escape(new_pname) + r"\s*=", call_arg) else call_arg)
+                        ins = (", " if (has_call_args and not prev_is_comma(tokens, close_tok)) else "") + carg
                         pos = pos_to_offset(offsets, *close_tok.start)
                         edits.append((pos, pos, ins))
 
@@ -1044,8 +1122,14 @@ def collect_move_dependencies(tree_from, target_node, from_file, to_file, existi
             else:
                 imports.append("from {}{} import {}".format("." * (st.level or 0), st.module or "", spec))
         else:
-            if any(b not in to_bound for b in hit):
-                dep_errors.append(hit[0])
+            for b in hit:
+                if b not in to_bound:
+                    dep_errors.append(b)
+                    break
+                key = _to_import_key(to_tree, b)
+                from_mod = rel_to_module(from_file)
+                if not (key and key[0] == "from" and key[2] == from_mod and key[3] == b):
+                    raise ValueError("@move conflict: {} already binds '{}' to something else, so the moved code would silently use that instead of {}.{}".format(to_file, b, from_mod, b))
     return imports, dep_errors
 
 
@@ -1151,6 +1235,11 @@ def op_move(files, from_file, symbol, to_file):
     if carried_imports:
         extracted = insert_imports(carried_imports, extracted, files.get(to_file, ""))
 
+    future_lines = []
+    for st in tree_from.body:
+        if isinstance(st, ast.ImportFrom) and st.module == "__future__":
+            for a in st.names:
+                future_lines.append("from __future__ import {}".format(a.name))
     next_files = dict(files)
     next_files[from_file] = new_from_src
 
@@ -1159,7 +1248,11 @@ def op_move(files, from_file, symbol, to_file):
         sep = "\n" if existing_to.endswith("\n") else "\n\n"
     else:
         sep = ""
-    next_files[to_file] = existing_to + sep + extracted
+    new_to = existing_to + sep + extracted
+    for fl in future_lines:
+        if fl not in new_to.splitlines():
+            new_to = insert_import_after_header(new_to, fl)
+    next_files[to_file] = new_to
 
     # Update `from old_mod import ...` across all other files
     for rel, src in list(next_files.items()):
@@ -1171,6 +1264,9 @@ def op_move(files, from_file, symbol, to_file):
         # Process bottom-up to preserve line numbers
         # Module-attribute access (`import old_mod; old_mod.symbol`) cannot be rewritten safely: refuse instead of breaking it.
         imp_nodes, mod_aliases = collect_module_refs(rel, tree, old_mod, old_stem)
+        for imp in imp_nodes:
+            if any(a.name == "*" for a in imp.names) and rel != from_file and rel != to_file:
+                raise ValueError("@move cannot safely rewrite 'from {} import *' in {}; use an explicit import first.".format(old_mod, rel))
         if mod_aliases:
             for n in ast.walk(tree):
                 if isinstance(n, ast.Attribute) and n.attr == symbol and dotted_name(n.value) in mod_aliases:

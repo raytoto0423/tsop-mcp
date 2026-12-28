@@ -71,6 +71,7 @@ function expandInlineNewlines(text) {
     let out = '';
     let q = null;
     let qStart = -1;
+    let lineStart = true;
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
       if (q) {
@@ -83,7 +84,18 @@ function expandInlineNewlines(text) {
         if (c === q) q = null;
         continue;
       }
-      if ((c === '"' || c === "'" || c === '`') && !ignore.has(i)) {
+      if (!q && lineStart && (text.startsWith('//', i) || c === '#')) {
+        // Comment line: copy verbatim up to the next literal "\\n" / real newline so apostrophes in prose never open a quote.
+        let j = i;
+        while (j < text.length && text[j] !== '\n' && !(text[j] === '\\' && text[j + 1] === 'n')) j++;
+        out += text.slice(i, j);
+        i = j - 1;
+        lineStart = false;
+        continue;
+      }
+      if (c === '\n') lineStart = true;
+      else if (c !== ' ' && c !== '\t') lineStart = false;
+      if ((c === '"' || c === "'" || c === '`') && !ignore.has(i) && !(c === "'" && i > 0 && /[A-Za-z0-9]/.test(text[i - 1]))) {
         q = c;
         qStart = i;
         out += c;
@@ -92,6 +104,7 @@ function expandInlineNewlines(text) {
       if (c === '\\' && text[i + 1] === 'n') {
         out += '\n';
         i++;
+        lineStart = true;
         continue;
       }
       out += c;
@@ -174,6 +187,13 @@ function parseFlags(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 2) {
+        const k = a.slice(2, eq);
+        const v = a.slice(eq + 1);
+        flags[k] = boolFlags.has(k) ? !/^(false|0|no)$/i.test(v) : v;
+        continue;
+      }
       const key = a.slice(2);
       if (boolFlags.has(key)) {
         flags[key] = true;

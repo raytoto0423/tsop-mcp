@@ -299,8 +299,14 @@ export function tokenizeRust(src) {
     if (/[0-9]/.test(ch)) {
       const start = i;
       const startLine = line;
+      let q0 = start - 1;
+      while (q0 >= 0 && /\s/.test(src[q0])) q0--;
+      const tupleIndex = q0 >= 0 && src[q0] === '.' && src[q0 - 1] !== '.';
       while (i < n && /[0-9A-Za-z_.]/.test(src[i])) {
-        if (src[i] === '.' && src[i + 1] === '.') break;
+        if (src[i] === '.') {
+          // `pair.0.run()` / `1.max(2)` / `0..n`: the dot is a separator unless it starts a float fraction
+          if (tupleIndex || src[i + 1] === '.' || /[A-Za-z_]/.test(src[i + 1] || '')) break;
+        }
         i++;
       }
       tokens.push({ type: 'number', text: src.slice(start, i), start, end: i, line: startLine });
@@ -826,6 +832,11 @@ function importsFromModule(ctoks, modPath, name, rel) {
   return false;
 }
 
+// Does this file declare its own type with that name (so `self.m()` there is NOT the target module's type)?
+function declaresOwnType(content, ownerType) {
+  return extractRustSymbols(content).symbols.some((s2) => s2.ownerType === ownerType || s2.name === ownerType);
+}
+
 function applyRsRename(files, op) {
   const src = files[op.file];
   if (src === undefined) throw new Error(`Rust file not found: ${op.file}`);
@@ -890,6 +901,7 @@ function applyRsRename(files, op) {
               throw new Error('@rename ' + op.symbol + ': unresolved receiver at ' + rel + ':' + tok.line);
             }
             if (enclosing.ownerType !== sym.ownerType) continue;
+            if (rel !== op.file && declaresOwnType(content, sym.ownerType) && !importsFromModule(ctoks, fileToModulePath(op.file), sym.ownerType, rel)) continue;
           }
           edits.push({ start: tok.start, end: tok.end, text: op.newName });
         }
@@ -938,6 +950,7 @@ function applyRsRename(files, op) {
         if (tok.type !== 'ident' || tok.text !== targetShort || handled.has(i)) continue;
         const prev = ctoks[i - 1];
         if (prev?.text === '.') continue; // struct fields / methods with the same name
+        if (ctoks[i + 1]?.text === '!' || (prev?.text === '!' && ctoks[i - 2]?.text === 'macro_rules')) continue; // macro namespace
         if (prev?.text === '::') {
           if (isDefFile ? (ctoks[i - 2]?.text === 'self' || ctoks[i - 2]?.text === 'crate' || (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) : (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) {
             edits.push({ start: tok.start, end: tok.end, text: op.newName });
@@ -954,6 +967,18 @@ function applyRsRename(files, op) {
     }
 
     if (edits.length > 0) {
+      if (!sym.ownerType) {
+        // A same-named binding (local, closure, parameter) in a rewritten file would capture the renamed references.
+        const editStarts = new Set(edits.map((e2) => e2.start));
+        for (let i = 0; i < ctoks.length; i++) {
+          const t3 = ctoks[i];
+          if (t3.type !== 'ident' || t3.text !== op.newName || editStarts.has(t3.start)) continue;
+          const pv = ctoks[i - 1]?.text;
+          if (pv === '.' || pv === '::' || ctoks[i + 1]?.text === '!' || (pv === '!' && ctoks[i - 2]?.text === 'macro_rules')) continue;
+          if (rel === op.file && ctoks[i - 1]?.text === 'fn') continue;
+          throw new Error(`@rename ${op.symbol} -> ${op.newName}: ${rel}:${t3.line} already uses "${op.newName}" as a local name; refusing a rename that could be captured or shadowed.`);
+        }
+      }
       nextFiles[rel] = applySpans(content, edits);
     }
   }
@@ -1005,7 +1030,8 @@ function applyRsAddParam(files, op) {
           while (e < ctoks.length && ctoks[e].text !== ';') e++;
           for (let k = i + 1; k < e; k++) {
             if (ctoks[k].text === modStem && ctoks[k + 1]?.text === '::' && modRefMatches(ctoks, k, modPath, rel)) {
-              for (let q = k + 2; q < e; q++) {
+              const bEnd = useBranchEnd(ctoks, k, e);
+              for (let q = k + 2; q < bEnd; q++) {
                 if ((ctoks[q].type === 'ident' && ctoks[q].text === sym.shortName && ctoks[q + 1]?.text !== 'as') || (ctoks[q].text === '*' && ctoks[q - 1]?.text === '::')) imported = true;
               }
             }
@@ -1031,6 +1057,7 @@ function applyRsAddParam(files, op) {
               throw new Error('@addparam ' + op.symbol + ': unresolved receiver at ' + rel + ':' + tok.line + ' (cannot prove the receiver is ' + sym.ownerType + ')');
             }
             if (innerImpl.type !== sym.ownerType) continue;
+            if (!isDefFile && declaresOwnType(content, sym.ownerType) && !importsFromModule(ctoks, modPath, sym.ownerType, rel)) continue;
           } else if (isAssoc && ctoks[i - 2]?.text === sym.ownerType && ctoks[i - 3]?.text === '::') {
             const q = ctoks[i - 4]?.text;
             const mp = fileToModulePath(op.file);
@@ -1110,6 +1137,19 @@ function applyRsMove(files, op) {
 
   const nextFiles = { ...files };
   let extracted = fromSrc.slice(sym.itemStart, sym.itemEnd);
+  if (op.toFile in files) {
+    // Bare names inside the moved item that resolve to siblings in the source file must not be captured by same-named
+    // items already defined in the destination.
+    const destTop = new Set(extractRustSymbols(files[op.toFile]).symbols.filter((s2) => !s2.ownerType && s2.name !== op.symbol).map((s2) => s2.name));
+    const srcTop = new Set(parsed.symbols.filter((s2) => !s2.ownerType && s2.name !== op.symbol).map((s2) => s2.name));
+    const bt = codeTokensOnly(tokenizeRust(extracted));
+    for (let q = 0; q < bt.length; q++) {
+      const nm = bt[q].text;
+      if (bt[q].type === 'ident' && srcTop.has(nm) && destTop.has(nm) && bt[q - 1]?.text !== '.' && bt[q - 1]?.text !== '::') {
+        throw new Error('@move ' + op.symbol + ': "' + nm + '" is defined in both ' + op.fromFile + ' and ' + op.toFile + '; moving would silently rebind it. Rename one first.');
+      }
+    }
+  }
   {
     // Visibility is decided from the item itself (token based), NOT from doc comments / attributes (which may contain "pub " or "]").
     const et = codeTokensOnly(tokenizeRust(extracted));
@@ -1239,7 +1279,17 @@ function applyRsMove(files, op) {
   }
 
   // Register `pub mod <toModLeaf>;` in crate root (lib.rs / main.rs) if new file
-  if (isNewFile && toModLeaf) {
+  if (isNewFile && toModLeaf && toMod.includes('::')) {
+    // nested module: declare it in its parent module file, which must already exist
+    const normTo = normRsRel(op.toFile);
+    const parentDir = normTo.replace(/\/[^/]*$/, '');
+    const parentCands = [parentDir + '/mod.rs', parentDir + '.rs'];
+    const parentFile = parentCands.find((c2) => c2 in nextFiles);
+    if (!parentFile) throw new Error('@move: destination ' + op.toFile + ' is a nested module but its parent module file (' + parentCands.join(' or ') + ') does not exist; create it first.');
+    const pt = codeTokensOnly(tokenizeRust(nextFiles[parentFile]));
+    const declaredP = pt.some((t, q) => t.text === 'mod' && pt[q + 1]?.text === toModLeaf && pt[q + 2]?.text === ';');
+    if (!declaredP) nextFiles[parentFile] = 'pub mod ' + toModLeaf + ';\n' + nextFiles[parentFile];
+  } else if (isNewFile && toModLeaf) {
     const rootCandidates = ['src/lib.rs', 'lib.rs', 'src/main.rs', 'main.rs'];
     for (const rootFile of rootCandidates) {
       if (rootFile in nextFiles) {

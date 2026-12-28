@@ -54,15 +54,15 @@ export function readDaemonMeta(rootDir) {
 
 export async function callDaemon(endpoint, method, params = {}, timeoutMs = 30000) {
   // Bursts of simultaneous clients can hit transient connect errors (busy named pipe / listen backlog): retry those only.
-  const RETRYABLE = new Set(['EBUSY', 'ECONNREFUSED', 'ECONNRESET', 'EAGAIN', 'EPIPE']);
+  const RETRYABLE = new Set(['EBUSY', 'ECONNREFUSED', 'ECONNRESET', 'EAGAIN', 'EPIPE', 'ENOENT']);
   let lastErr;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 10; attempt++) {
     try {
       return await callDaemonOnce(endpoint, method, params, timeoutMs);
     } catch (err) {
       lastErr = err;
       if (!(err && err.connectPhase && RETRYABLE.has(err.code))) throw err;
-      await new Promise((r) => setTimeout(r, 25 * (attempt + 1) + Math.floor(Math.random() * 25)));
+      await new Promise((r) => setTimeout(r, Math.min(400, 25 * (attempt + 1)) + Math.floor(Math.random() * 40)));
     }
   }
   throw lastErr;
@@ -231,7 +231,10 @@ export async function startDaemonServer(opts = {}) {
         startedAt,
         warmupMs,
         requestCount,
-        watcherActive: watchInfo.watcherActive,
+        watcherActive: (() => {
+          const cs = getProjectDiskCacheStats();
+          return cs.entries.some((e) => e.watcherActive);
+        })(),
         cacheStats: getProjectDiskCacheStats(),
         memoryMB: +(process.memoryUsage().heapUsed / (1024 * 1024)).toFixed(1),
       };
@@ -267,7 +270,9 @@ export async function startDaemonServer(opts = {}) {
       });
     }
     if (method === 'undo') {
-      return undoTransactionOnDisk(targetDir, { txId: params.txId, force: !!params.force });
+      const undone = undoTransactionOnDisk(targetDir, { txId: params.txId, force: !!params.force });
+      try { enableProjectWatcher(absRoot, { subDir }); } catch { /* best effort */ }
+      return undone;
     }
     if (method === 'history') {
       return getTransactionHistory(targetDir, { limit: params.limit || 20 });
@@ -290,18 +295,20 @@ export async function startDaemonServer(opts = {}) {
     throw new Error(`Unknown daemon method: ${method}`);
   }
 
-  server = net.createServer((socket) => {
+  server = net.createServer({ allowHalfOpen: true }, (socket) => {
     socket.on('error', () => {
       // Ignore client disconnects (EPIPE / ECONNRESET) gracefully
     });
     let buf = '';
     const decoder = new StringDecoder('utf8');
-    socket.on('data', (chunk) => {
-      buf += decoder.write(chunk);
+    const drain = (final) => {
       let nl;
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
+      while (true) {
+        nl = buf.indexOf('\n');
+        let line;
+        if (nl !== -1) { line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1); }
+        else if (final && buf.trim()) { line = buf.trim(); buf = ''; }
+        else break;
         if (!line) continue;
         let reqId = null;
         try {
@@ -317,6 +324,22 @@ export async function startDaemonServer(opts = {}) {
           }
         }
       }
+      if (final && !socket.destroyed) socket.end();
+    };
+    socket.on('data', (chunk) => {
+      buf += decoder.write(chunk);
+      drain(false);
+      // A client may half-close right after writing a request without a trailing newline (and on Windows named pipes the
+      // peer's EOF can race ahead of a reply): answer as soon as the buffered text is one complete JSON object.
+      if (buf.trim() && !buf.includes('\n')) {
+        let complete = false;
+        try { const o = JSON.parse(buf.trim()); complete = !!o && typeof o === 'object'; } catch { /* partial */ }
+        if (complete) { buf += '\n'; drain(false); }
+      }
+    });
+    socket.on('end', () => {
+      buf += decoder.end();
+      drain(true);
     });
   });
 

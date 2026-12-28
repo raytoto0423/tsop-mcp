@@ -22,6 +22,7 @@ import {
   executeTransactionOnDisk,
   planTransactionOnDisk,
   generateReceipt,
+  undoTransactionOnDisk,
   verifyAllReceipts,
   loadTrustStore,
   resolveContainedSubDir,
@@ -276,11 +277,51 @@ export class OpProtocolRegistry {
     };
   }
 
+  // Split ops text into op chunks (a header line starting with "@" plus its body lines) and tag each with a language.
+  // Returns null when ops cannot be assigned. "@organize" without a file path is TypeScript-only.
+  _splitOpsByLanguage(opsText) {
+    const lines = String(opsText || '').split(/\r?\n/);
+    const chunks = [];
+    let cur = null;
+    let inBlock = false;
+    for (const raw of lines) {
+      const t = raw.trim();
+      if (inBlock) { cur.lines.push(raw); if (t.startsWith('>>>')) inBlock = false; continue; }
+      if (t.startsWith('@')) {
+        cur = { lines: [raw], lang: this.inferLanguageFromOps(t) };
+        if (!cur.lang && /^@organize\b/.test(t)) cur.lang = 'typescript';
+        chunks.push(cur);
+        continue;
+      }
+      if (t === '<<<' && cur) { inBlock = true; cur.lines.push(raw); continue; }
+      if (cur) cur.lines.push(raw);
+      else if (t) { cur = { lines: [raw], lang: null, comment: true }; chunks.push(cur); }
+    }
+    return chunks.filter((c) => !c.comment);
+  }
+
+  _resolveOpsLanguage(opsText, opts) {
+    if (opts.language && opts.language !== 'auto') return { lang: opts.language };
+    const chunks = this._splitOpsByLanguage(opsText);
+    if (chunks.length && chunks.every((c) => c.lang)) {
+      const langs = [...new Set(chunks.map((c) => c.lang))];
+      if (langs.length === 1) return { lang: langs[0] };
+      return { mixed: chunks };
+    }
+    return { lang: this.inferLanguageFromOps(opsText) };
+  }
+
   planPolyglot(rootDir, opsText, opts = {}) {
-    const lang =
-      opts.language && opts.language !== 'auto'
-        ? opts.language
-        : this.inferLanguageFromOps(opsText);
+    const rl = this._resolveOpsLanguage(opsText, opts);
+    if (rl.mixed) {
+      const results = rl.mixed.map((c) => {
+        const a = this.getAdapter(c.lang);
+        if (!a) throw new Error(`Unknown Op-Protocol language adapter: "${c.lang}"`);
+        return { language: c.lang, ...a.plan(rootDir, c.lines.join('\n'), opts) };
+      });
+      return { ok: results.every((r) => r.ok), language: 'mixed', results, elapsedMs: results.reduce((n, r) => n + (r.elapsedMs || 0), 0) };
+    }
+    const lang = rl.lang;
     if (!lang) {
       throw new Error('Could not infer language from opsText. Specify --lang <typescript|python|rust>.');
     }
@@ -289,11 +330,58 @@ export class OpProtocolRegistry {
     return adapter.plan(rootDir, opsText, opts);
   }
 
+  // Mixed-language ops: apply one language group at a time; if a later group fails, undo the earlier ones.
+  _applyMixed(rootDir, chunks, opts) {
+    const t0 = Date.now();
+    const groups = [];
+    for (const c of chunks) {
+      const last = groups[groups.length - 1];
+      if (last && last.lang === c.lang) last.lines.push(...c.lines);
+      else groups.push({ lang: c.lang, lines: [...c.lines] });
+    }
+    const done = [];
+    const results = [];
+    for (const g of groups) {
+      const adapter = this.getAdapter(g.lang);
+      if (!adapter) throw new Error(`Unknown Op-Protocol language adapter: "${g.lang}"`);
+      let r;
+      try { r = adapter.apply(rootDir, g.lines.join('\n'), { ...opts, writeReceipt: false, sign: false }); }
+      catch (e) { r = { ok: false, error: e?.message || String(e), message: e?.message || String(e) }; }
+      results.push({ language: g.lang, ...r });
+      if (!r.ok) {
+        const rolledBack = [];
+        if (!opts.dryRun) {
+          for (const d of done.reverse()) {
+            try { rolledBack.push({ txId: d.txId, ok: !!undoTransactionOnDisk(rootDir, { txId: d.txId }).ok }); }
+            catch (e) { rolledBack.push({ txId: d.txId, ok: false, error: e?.message }); }
+          }
+        }
+        return { ok: false, language: 'mixed', results, rolledBack, message: `Mixed-language transaction failed in ${g.lang}; earlier groups rolled back.`, elapsedMs: Date.now() - t0 };
+      }
+      if (r.txId && !opts.dryRun) done.push(r);
+    }
+    const out = {
+      ok: true,
+      language: 'mixed',
+      txId: done.length ? done[done.length - 1].txId : undefined,
+      txIds: done.map((d) => d.txId),
+      changedFiles: results.flatMap((r) => r.changedFiles || []),
+      results,
+      elapsedMs: Date.now() - t0,
+    };
+    if (opts.writeReceipt || opts.sign) {
+      out.receipts = done.map((d) => {
+        const rec = generateReceipt(rootDir, { txId: d.txId, writeFile: true, sign: !!opts.sign, privateKeyPath: opts.privateKeyPath, privateKeyPem: opts.privateKeyPem });
+        return { txId: d.txId, ok: !!rec.ok, receiptPath: rec.savedPath || null, signed: !!rec.signed };
+      });
+    }
+    return out;
+  }
+
   applyPolyglot(rootDir, opsText, opts = {}) {
-    const lang =
-      opts.language && opts.language !== 'auto'
-        ? opts.language
-        : this.inferLanguageFromOps(opsText);
+    const rl = this._resolveOpsLanguage(opsText, opts);
+    if (rl.mixed) return this._applyMixed(rootDir, rl.mixed, opts);
+    const lang = rl.lang;
     if (!lang) {
       throw new Error('Could not infer language from opsText. Specify --lang <typescript|python|rust>.');
     }
@@ -572,14 +660,17 @@ export function auditGitPr(rootDir, opts = {}) {
     (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID'
   );
 
+  let trustInfo = { keys: [] };
+  let trustStoreError = null;
+  try { trustInfo = loadTrustStore(absRoot); } catch (e) { trustStoreError = e.message; }
   const policyPassed =
+    !trustStoreError &&
     driftedOrInvalid === 0 &&
     revokedOrBadReceipts.length === 0 &&
     coveragePct >= Number(minCoverage || 0) &&
     (!requireSignature || unsignedVerified === 0);
 
   const status = policyPassed ? 'COMPLIANT' : 'NON_COMPLIANT';
-  const trustInfo = loadTrustStore(absRoot);
 
   const mdLines = [
     `### Op-Protocol v1 Git PR Compliance Audit — **${status}**`,

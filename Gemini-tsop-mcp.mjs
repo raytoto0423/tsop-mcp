@@ -364,6 +364,19 @@ function handleToolCall(name, rawArgs = {}) {
             continue;
           }
           if (c === '"' || c === "'" || c === '`') q = c;
+          else if (c === '/' && str[i + 1] !== '/' && str[i + 1] !== '*' && /(^|[=(,:?&|!;{\[]\s*)$/.test(str.slice(0, i)) ) {
+            // Regex literal: skip to its closing unescaped "/" (character classes may contain "/").
+            let j = i + 1;
+            let cls = false;
+            for (; j < str.length; j++) {
+              if (str[j] === '\\') { j++; continue; }
+              if (str[j] === '[') cls = true;
+              else if (str[j] === ']') cls = false;
+              else if (str[j] === '/' && !cls) break;
+            }
+            if (j >= str.length) return false;
+            i = j;
+          }
           else if ('([{'.includes(c)) st.push(c);
           else if (pairs[c]) {
             if (st.pop() !== pairs[c]) return false;
@@ -377,7 +390,8 @@ function handleToolCall(name, rawArgs = {}) {
           throw new Error(`Invalid argument "${k}": unbalanced brackets or quotes (possible DSL injection).`);
         }
       }
-      if (typeof args.paramDecl === 'string' && /(^|[\s)])call:/.test(args.paramDecl)) {
+      const stripLiterals = (str) => str.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+      if (typeof args.paramDecl === 'string' && /(^|[\s)])call:/.test(stripLiterals(args.paramDecl))) {
         throw new Error('Invalid argument "paramDecl": must not contain "call:" (use callArg).');
       }
       for (const k of ['file', 'fromFile', 'toFile', 'oldName', 'newName', 'funcName', 'paramName', 'symbol']) {
