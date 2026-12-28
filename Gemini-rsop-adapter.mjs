@@ -333,6 +333,19 @@ function codeTokensOnly(tokens) {
   return tokens.filter((t) => t.type !== 'comment');
 }
 
+// Accept a direct struct literal binding only in the same straight-line block.
+function localStructReceiver(ts, i, owner) {
+  const name = ts[i - 2]?.text;
+  if (!name || !['=', ';', '{', 'return'].includes(ts[i - 3]?.text)) return false;
+  let k = i - 3;
+  while (k >= 0 && !['{', '}', '|', '!', '=>', name].includes(ts[k].text)) k--;
+  if (ts[k]?.text !== '}' || ts[k + 1]?.text !== ';') return false;
+  while (--k >= 0 && !['{', '}'].includes(ts[k].text)) {}
+  return ts[k]?.text === '{' && ts[k - 1]?.text === owner &&
+    ts[k - 2]?.text === '=' && ts[k - 3]?.text === name &&
+    ts[k - 4]?.text === 'let' && [';', '{'].includes(ts[k - 5]?.text);
+}
+
 function findMatchingDelim(ctoks, openIdx, openCh, closeCh) {
   let depth = 0;
   for (let i = openIdx; i < ctoks.length; i++) {
@@ -1002,7 +1015,10 @@ function applyRsRename(files, op) {
               if (!importsFromModule(ctoks, modPathM, sym.ownerType, rel)) continue;
             }
           }
-          if (isDotMethodCall || ctoks[i - 2]?.text === 'Self') {
+          const localOwner = isDotMethodCall && localStructReceiver(ctoks, i, sym.ownerType) &&
+            (rel === op.file || (!declaresOwnType(content, sym.ownerType) &&
+              importsFromModule(ctoks, fileToModulePath(op.file), sym.ownerType, rel)));
+          if (!localOwner && (isDotMethodCall || ctoks[i - 2]?.text === 'Self')) {
             const innerImpl = innermostImpl(implRangesOf(ctoks), tok.start);
             const enclosing = innerImpl ? { ownerType: innerImpl.type } : fParsed.symbols.find(s => s.ownerType && s.itemStart <= tok.start && tok.start < s.itemEnd);
             if (!enclosing || (isDotMethodCall && (ctoks[i - 2]?.text !== 'self' || ctoks[i - 3]?.text === '.'))) {

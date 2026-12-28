@@ -83,4 +83,21 @@ t('V6-35 rename accepts closure body call; still rejects real closure param shad
   assert.notEqual(verifyReceipt(d, { receiptPath: rec.savedPath }).ok, true);
   n++; console.log('ok V6-07 receipt not VERIFIED'); done(d);
 }
+
+for (const shadow of ['', 'let inv = other();']) {
+  t('rename local struct receiver ' + (shadow ? 'rejects shadowing' : 'across modules'), () => {
+    const src = 'use crate::pricing::{Invoice}; pub fn f(){ let inv = Invoice {}; ' + shadow + ' inv.run(); }';
+    const d = proj({
+      'lib.rs': 'pub mod pricing; pub mod checkout;',
+      'pricing.rs': 'pub struct Invoice {} impl Invoice { pub fn run(&self) {} }',
+      'checkout.rs': src
+    });
+    try {
+      const res = executeRustTransactionOnDisk(d, '@rename pricing.rs Invoice.run -> step');
+      assert.equal(res.ok, !shadow, res.message);
+      if (shadow) assert.match(res.message, /unresolved receiver/);
+      assert.equal(rd(d, 'checkout.rs'), shadow ? src : src.replace('inv.run', 'inv.step'));
+    } finally { done(d); }
+  });
+}
 console.log(`\n${n} tests passed`);
