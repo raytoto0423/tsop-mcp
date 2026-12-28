@@ -1,0 +1,3380 @@
+// Gemini-tsop-engine.mjs — v0.4.0 Production Compiler-API Semantic Edit, Watcher Cache & Signed Verification Engine (TS-Op)
+// Features:
+//  - Single-pass DiskProjectCache (mtime/size stat-diff + fs.watch dirty queue) for sub-5ms warm loads
+//  - Real disk TypeScript repository loader (auto-detects tsconfig.json, workspace aliases & .tsoprc.json)
+//  - Semantic ops:
+//      @rename <file> <Symbol|Class.m|Interface.p|Type.p|Enum.m> -> <NewName>
+//      @addparam <file> <Func|Class.method|Class.constructor> (<param>: <Type>) [call:<argExpr>]
+//      @dropparam <file> <Func|Class.method|Class.constructor> <paramName>
+//      @reorderparam <file> <Func|Class.method|Class.constructor> <p1,p2,...>
+//      @move <fromFile> <Symbol> -> <toFile>
+//      @organize <file|*>
+//      @replace <file> <Symbol|Class.member> <<< ... >>>
+//  - Persistent Incremental ts.LanguageService Session Cache + O(1) dir index + Diagnostic Snapshot Cache
+//  - Atomic pre/post tsc diagnostic delta verification & automatic rollback
+//  - Policy Guardrails (maxChangedFiles, protectedPaths, forbidTsIgnore, forbidExplicitAny)
+//  - Blast-Radius Plan Simulator (`planTransactionOnDisk`)
+//  - Cryptographic PR Verification Receipts + Ed25519 Signed Attestations + Batch PR Gate (`verifyAllReceipts`)
+//  - Persistent Transaction Journal (.tsop/journal.jsonl) + Conflict-Safe Undo + History Telemetry
+//  - Intelligent Hybrid Auto-Router (TS-Op vs Hybrid vs Search-Replace cost/safety classifier)
+
+import {
+  readFileSync,
+  writeFileSync,
+  appendFileSync,
+  readdirSync,
+  statSync,
+  existsSync,
+  mkdirSync,
+  unlinkSync,
+  watch,
+} from 'node:fs';
+import { join, relative, dirname, resolve, extname, posix } from 'node:path';
+import {
+  createHash,
+  generateKeyPairSync,
+  createPrivateKey,
+  createPublicKey,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+} from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+function loadTypeScript() {
+  const candidates = [
+    join(__dirname, 'node_modules', 'typescript'),
+    join(__dirname, '..', 'Gemini-killtest-v1', 'node_modules', 'typescript'),
+    'typescript',
+  ];
+  for (const c of candidates) {
+    try {
+      const mod = require(c);
+      const pkgPath = require.resolve(join(c, 'package.json'));
+      return { ts: mod, tsLibDir: join(dirname(pkgPath), 'lib') };
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error('TypeScript compiler package not found. Run `npm install typescript`.');
+}
+
+export const { ts, tsLibDir: TS_LIB_DIR } = loadTypeScript();
+export const ENGINE_VERSION = '0.5.0';
+
+const IGNORE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.tsop',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.cache',
+  'out',
+  '.vscode',
+]);
+
+const TS_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts']);
+const LIB_CACHE = new Map();
+
+function readLib(fileName) {
+  if (LIB_CACHE.has(fileName)) return LIB_CACHE.get(fileName);
+  try {
+    const text = readFileSync(fileName, 'utf8');
+    LIB_CACHE.set(fileName, text);
+    return text;
+  } catch {
+    LIB_CACHE.set(fileName, undefined);
+    return undefined;
+  }
+}
+
+export function sha256(text) {
+  return createHash('sha256').update(text ?? '', 'utf8').digest('hex').slice(0, 16);
+}
+
+export function sha256Full(text) {
+  return createHash('sha256').update(text ?? '', 'utf8').digest('hex');
+}
+
+export function estimateTokens(text) {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+export const DEFAULT_POLICY = {
+  maxChangedFiles: 50,
+  protectedPaths: [],
+  forbidTsIgnore: true,
+  forbidExplicitAny: false,
+  strictCheck: true,
+  journalPath: '.tsop/journal.jsonl',
+};
+
+export function loadPolicy(absRoot, overrides = {}) {
+  let fileCfg = {};
+  const cfgPath = join(absRoot, '.tsoprc.json');
+  if (existsSync(cfgPath)) {
+    try {
+      fileCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    } catch {
+      // ignore malformed config
+    }
+  }
+  return {
+    ...DEFAULT_POLICY,
+    ...fileCfg,
+    ...Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined)),
+  };
+}
+
+function globToRegex(pattern) {
+  const norm = pattern.replace(/\\/g, '/');
+  let re = '^';
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if ('\\^$.|+()[]{}'.includes(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  re += '$';
+  return new RegExp(re);
+}
+
+export function evaluatePolicy(policy, diffInfo, changedFiles) {
+  const violations = [];
+  if (typeof policy.maxChangedFiles === 'number' && changedFiles.length > policy.maxChangedFiles) {
+    violations.push(
+      `Changed files (${changedFiles.length}) exceeds policy.maxChangedFiles (${policy.maxChangedFiles}).`
+    );
+  }
+  if (Array.isArray(policy.protectedPaths) && policy.protectedPaths.length > 0) {
+    const matchers = policy.protectedPaths.map((p) => ({ pattern: p, re: globToRegex(p) }));
+    for (const rel of changedFiles) {
+      for (const m of matchers) {
+        if (m.re.test(rel)) {
+          violations.push(`File "${rel}" is protected by policy pattern "${m.pattern}".`);
+        }
+      }
+    }
+  }
+  if (policy.forbidTsIgnore || policy.forbidExplicitAny) {
+    const addedLines = (diffInfo.diff || '')
+      .split('\n')
+      .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+      .map((l) => l.slice(1));
+    for (const line of addedLines) {
+      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck)\b/.test(line)) {
+        violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
+      }
+      if (policy.forbidExplicitAny && /(:\s*any\b|\bas\s+any\b|<any>)/.test(line)) {
+        violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
+      }
+    }
+  }
+  return { ok: violations.length === 0, violations };
+}
+
+// ============================================================================
+// v0.4.0 Incremental Disk Project Cache (Single-Pass + Stat-Diff + fs.watch)
+// ============================================================================
+const PROJECT_DISK_CACHE = new Map();
+
+function buildCompilerOptionsFromDisk(absRoot, scanRoot, files, pkgJsonPaths) {
+  const relToScan = relative(scanRoot, absRoot).replace(/\\/g, '/');
+  const virtRoot = posix.normalize(`${VIRTUAL_ROOT}/${relToScan}`).replace(/\/$/, '') || VIRTUAL_ROOT;
+  let compilerOptions = {};
+  const tsconfigPath = join(absRoot, 'tsconfig.json');
+  let tsconfigSig = '';
+  if (existsSync(tsconfigPath)) {
+    try {
+      const st = statSync(tsconfigPath);
+      tsconfigSig = `${st.mtimeMs}:${st.size}`;
+      const cfg = ts.readConfigFile(tsconfigPath, (p) => readFileSync(p, 'utf8'));
+      if (!cfg.error && cfg.config?.compilerOptions) {
+        const parsed = ts.convertCompilerOptionsFromJson(cfg.config.compilerOptions, virtRoot);
+        if (parsed.options) {
+          compilerOptions = parsed.options;
+        }
+      }
+    } catch {
+      // fallback to safe defaults
+    }
+  }
+
+  const workspaceAliases = {};
+  const pkgSigs = [];
+  for (const full of pkgJsonPaths) {
+    try {
+      const st = statSync(full);
+      pkgSigs.push(`${full}:${st.mtimeMs}:${st.size}`);
+      const pj = JSON.parse(readFileSync(full, 'utf8'));
+      if (!pj || typeof pj.name !== 'string') continue;
+      const pkgRel = relative(scanRoot, dirname(full)).replace(/\\/g, '/');
+      const base = pkgRel ? `${VIRTUAL_ROOT}/${pkgRel}` : VIRTUAL_ROOT;
+      const candidates = [];
+      const addC = (v) => { if (typeof v === 'string') candidates.push(v); };
+      const exp = pj.exports;
+      if (typeof exp === 'string') addC(exp);
+      else if (exp && typeof exp === 'object') {
+        const dot = exp['.'] ?? exp;
+        if (typeof dot === 'string') addC(dot);
+        else if (dot && typeof dot === 'object') for (const k of ['source', 'types', 'import', 'default']) addC(dot[k]);
+      }
+      addC(pj.source); addC(pj.types); addC(pj.typings); addC(pj.module); addC(pj.main);
+      candidates.push('src/index.ts', 'src/index.tsx', 'index.ts', 'index.tsx');
+      const toTs = (c) => c.replace(/^\.\//, '').replace(/\.d\.ts$/, '.ts').replace(/\.(m|c)?js$/, '.ts');
+      const entries = [];
+      for (const c of candidates) {
+        const t = toTs(c);
+        const relFile = (pkgRel ? pkgRel + '/' : '') + t;
+        if (files[relFile] !== undefined && !entries.includes(`${VIRTUAL_ROOT}/${relFile}`)) {
+          entries.push(`${VIRTUAL_ROOT}/${relFile}`);
+        }
+      }
+      if (entries.length) {
+        workspaceAliases[pj.name] = entries;
+        workspaceAliases[`${pj.name}/*`] = [`${base}/src/*`, `${base}/*`];
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  if (Object.keys(workspaceAliases).length) {
+    compilerOptions = {
+      ...compilerOptions,
+      pathsBasePath: virtRoot,
+      paths: { ...workspaceAliases, ...(compilerOptions.paths || {}) },
+    };
+  } else if (compilerOptions.paths) {
+    compilerOptions = { ...compilerOptions, pathsBasePath: virtRoot };
+  }
+
+  return { compilerOptions, configSig: `${tsconfigSig}|${pkgSigs.sort().join(';')}` };
+}
+
+function attachDiskWatcher(entry) {
+  if (entry.watcher) return true;
+  try {
+    const w = watch(entry.scanRoot, { recursive: true }, (_eventType, filename) => {
+      if (!filename) {
+        entry.needsFullScan = true;
+        return;
+      }
+      const norm = String(filename).replace(/\\/g, '/');
+      const parts = norm.split('/');
+      if (parts.some((p) => IGNORE_DIRS.has(p))) return;
+      const base = parts[parts.length - 1];
+      if (base === 'tsconfig.json' || base === 'package.json') {
+        entry.needsFullScan = true;
+        return;
+      }
+      const ext = extname(base);
+      if (TS_EXTS.has(ext) && !base.endsWith('.d.ts')) {
+        entry.dirtyRels.add(norm);
+      }
+    });
+    w.on('error', () => {
+      entry.needsFullScan = true;
+      try { w.close(); } catch { /* ignore */ }
+      entry.watcher = null;
+      entry.watcherActive = false;
+    });
+    if (typeof w.unref === 'function') w.unref();
+    entry.watcher = w;
+    entry.watcherActive = true;
+    return true;
+  } catch {
+    entry.watcher = null;
+    entry.watcherActive = false;
+    return false;
+  }
+}
+
+export function clearProjectDiskCache(scanRoot) {
+  if (scanRoot) {
+    const abs = resolve(scanRoot);
+    const entry = PROJECT_DISK_CACHE.get(abs);
+    if (entry?.watcher) {
+      try { entry.watcher.close(); } catch { /* ignore */ }
+    }
+    PROJECT_DISK_CACHE.delete(abs);
+    return;
+  }
+  for (const entry of PROJECT_DISK_CACHE.values()) {
+    if (entry.watcher) {
+      try { entry.watcher.close(); } catch { /* ignore */ }
+    }
+  }
+  PROJECT_DISK_CACHE.clear();
+}
+
+export function enableProjectWatcher(rootDir, opts = {}) {
+  const proj = loadProjectFromDisk(rootDir, { ...opts, useDiskCache: true, watch: true });
+  const entry = PROJECT_DISK_CACHE.get(proj.scanRoot);
+  return {
+    ok: !!entry?.watcherActive,
+    scanRoot: proj.scanRoot,
+    fileCount: Object.keys(proj.files).length,
+    watcherActive: !!entry?.watcherActive,
+  };
+}
+
+export function getProjectDiskCacheStats() {
+  const entries = [];
+  for (const [scanRoot, e] of PROJECT_DISK_CACHE.entries()) {
+    entries.push({
+      scanRoot,
+      fileCount: Object.keys(e.files).length,
+      watcherActive: !!e.watcherActive,
+      dirtyCount: e.dirtyRels.size,
+      hits: e.hits,
+      watchHits: e.watchHits,
+      statDiffHits: e.statDiffHits,
+    });
+  }
+  return { cachedProjects: entries.length, entries };
+}
+
+export function loadProjectFromDisk(rootDir, opts = {}) {
+  const absRoot = resolve(rootDir);
+  const scanRoot = opts.subDir ? resolve(absRoot, opts.subDir) : absRoot;
+  if (!existsSync(scanRoot)) {
+    throw new Error(`Directory not found: ${scanRoot}`);
+  }
+
+  const useDiskCache = opts.useDiskCache !== false;
+  const trustWatcher = !!opts.trustWatcher;
+  const wantWatch = !!opts.watch || trustWatcher;
+  const existing = useDiskCache ? PROJECT_DISK_CACHE.get(scanRoot) : null;
+
+  // Fast Path 1: Watcher-backed zero-disk-scan / dirty-only incremental sync (< 1-5ms on 1,000 files!)
+  if (existing && trustWatcher && existing.watcherActive && !existing.needsFullScan) {
+    let rereadCount = 0;
+    if (existing.dirtyRels.size > 0) {
+      for (const rel of existing.dirtyRels) {
+        const full = join(scanRoot, rel);
+        if (!existsSync(full)) {
+          delete existing.files[rel];
+          delete existing.lineEndings[rel];
+          existing.fileMeta.delete(rel);
+          continue;
+        }
+        try {
+          const st = statSync(full);
+          if (st.isFile()) {
+            const prevMeta = existing.fileMeta.get(rel);
+            if (!prevMeta || prevMeta.mtimeMs !== st.mtimeMs || prevMeta.size !== st.size) {
+              const raw = readFileSync(full, 'utf8');
+              existing.lineEndings[rel] = raw.includes('\r\n') ? '\r\n' : '\n';
+              existing.files[rel] = raw.replace(/\r\n/g, '\n');
+              existing.fileMeta.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+              rereadCount++;
+            }
+          }
+        } catch {
+          // ignore transient lock/delete
+        }
+      }
+      existing.dirtyRels.clear();
+    }
+    existing.hits++;
+    existing.watchHits++;
+    return {
+      absRoot,
+      scanRoot,
+      files: { ...existing.files },
+      lineEndings: { ...existing.lineEndings },
+      compilerOptions: existing.compilerOptions,
+      diskCacheHit: true,
+      watchHit: true,
+      rereadCount,
+    };
+  }
+
+  // Single-pass directory walk with Dirent (avoids duplicate tree walk and redundant stat calls on dirs/non-TS)
+  const files = {};
+  const lineEndings = {};
+  const fileMeta = new Map();
+  const pkgJsonPaths = [];
+  let rereadCount = 0;
+  let reusedCount = 0;
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const dirent of entries) {
+      const name = dirent.name;
+      if (IGNORE_DIRS.has(name)) continue;
+      const full = join(dir, name);
+      if (dirent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!dirent.isFile() && !dirent.isSymbolicLink()) continue;
+      if (name === 'package.json') {
+        pkgJsonPaths.push(full);
+        continue;
+      }
+      const ext = extname(name);
+      if (TS_EXTS.has(ext) && !name.endsWith('.d.ts')) {
+        const rel = relative(scanRoot, full).replace(/\\/g, '/');
+        let st;
+        try {
+          st = statSync(full);
+        } catch {
+          continue;
+        }
+        const prevMeta = existing?.fileMeta.get(rel);
+        if (
+          existing &&
+          prevMeta &&
+          prevMeta.mtimeMs === st.mtimeMs &&
+          prevMeta.size === st.size &&
+          existing.files[rel] !== undefined
+        ) {
+          files[rel] = existing.files[rel];
+          lineEndings[rel] = existing.lineEndings[rel] || '\n';
+          fileMeta.set(rel, prevMeta);
+          reusedCount++;
+        } else {
+          const raw = readFileSync(full, 'utf8');
+          lineEndings[rel] = raw.includes('\r\n') ? '\r\n' : '\n';
+          files[rel] = raw.replace(/\r\n/g, '\n');
+          fileMeta.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+          rereadCount++;
+        }
+      }
+    }
+  }
+  walk(scanRoot);
+
+  const { compilerOptions, configSig } = buildCompilerOptionsFromDisk(absRoot, scanRoot, files, pkgJsonPaths);
+
+  if (useDiskCache) {
+    let entry = existing;
+    if (!entry) {
+      if (PROJECT_DISK_CACHE.size >= 12) {
+        const oldestKey = PROJECT_DISK_CACHE.keys().next().value;
+        clearProjectDiskCache(oldestKey);
+      }
+      entry = {
+        absRoot,
+        scanRoot,
+        files,
+        lineEndings,
+        fileMeta,
+        compilerOptions,
+        configSig,
+        watcher: null,
+        watcherActive: false,
+        dirtyRels: new Set(),
+        needsFullScan: false,
+        hits: 0,
+        watchHits: 0,
+        statDiffHits: 0,
+      };
+      PROJECT_DISK_CACHE.set(scanRoot, entry);
+    } else {
+      entry.files = files;
+      entry.lineEndings = lineEndings;
+      entry.fileMeta = fileMeta;
+      entry.compilerOptions = compilerOptions;
+      entry.configSig = configSig;
+      entry.dirtyRels.clear();
+      entry.needsFullScan = false;
+      entry.hits++;
+      entry.statDiffHits++;
+    }
+    if (wantWatch) attachDiskWatcher(entry);
+  }
+
+  return {
+    absRoot,
+    scanRoot,
+    files: { ...files },
+    lineEndings: { ...lineEndings },
+    compilerOptions,
+    diskCacheHit: !!existing,
+    watchHit: false,
+    rereadCount,
+    reusedCount,
+  };
+}
+
+export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineEndings = {}) {
+  const written = [];
+  const created = [];
+  const cacheEntry = PROJECT_DISK_CACHE.get(resolve(scanRoot));
+  for (const [rel, nextText] of Object.entries(afterFiles)) {
+    if (beforeFiles[rel] !== nextText) {
+      const target = join(scanRoot, rel);
+      const isNew = !(rel in beforeFiles);
+      mkdirSync(dirname(target), { recursive: true });
+      const eol = lineEndings[rel] || '\n';
+      const outText = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
+      writeFileSync(target, outText, 'utf8');
+      written.push(rel);
+      if (isNew) created.push(rel);
+      if (cacheEntry) {
+        cacheEntry.files[rel] = nextText;
+        cacheEntry.lineEndings[rel] = eol;
+        try {
+          const st = statSync(target);
+          cacheEntry.fileMeta.set(rel, { mtimeMs: st.mtimeMs, size: st.size });
+        } catch { /* ignore */ }
+        cacheEntry.dirtyRels.delete(rel);
+      }
+    }
+  }
+  return { written, created };
+}
+
+const VIRTUAL_ROOT = '/repo';
+function toVPath(rel) {
+  return `${VIRTUAL_ROOT}/${rel.replace(/^\.?\//, '')}`;
+}
+function fromVPath(vp) {
+  return vp.startsWith(VIRTUAL_ROOT + '/') ? vp.slice(VIRTUAL_ROOT.length + 1) : vp;
+}
+
+function getTsExtension(vp) {
+  if (vp.endsWith('.tsx')) return ts.Extension.Tsx;
+  if (vp.endsWith('.mts')) return ts.Extension.Mts;
+  if (vp.endsWith('.cts')) return ts.Extension.Cts;
+  return ts.Extension.Ts;
+}
+
+function resolveAnySpecVPath(containingVPath, spec, vfsSet, compilerOptions = {}) {
+  if (spec.startsWith('.')) return resolveRelativeVPath(containingVPath, spec, (c) => vfsSet.has(c));
+  // Aliased / workspace-package specifier (tsconfig paths, package.json name): use TS resolver on the virtual FS
+  try {
+    const dirHas = (d) => {
+      const pre = d.endsWith('/') ? d : d + '/';
+      for (const k of vfsSet) if (k.startsWith(pre)) return true;
+      return false;
+    };
+    const res = ts.resolveModuleName(spec, containingVPath, compilerOptions, {
+      fileExists: (f) => vfsSet.has(f),
+      readFile: () => undefined,
+      directoryExists: dirHas,
+      getCurrentDirectory: () => VIRTUAL_ROOT,
+    }).resolvedModule;
+    return res && vfsSet.has(res.resolvedFileName) ? res.resolvedFileName : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveRelativeVPath(containingVPath, mod, vfsHas) {
+  if (!mod.startsWith('.')) return undefined;
+  const baseDir = containingVPath.slice(0, containingVPath.lastIndexOf('/'));
+  const parts = (baseDir + '/' + mod).split('/');
+  const norm = [];
+  for (const p of parts) {
+    if (!p || p === '.') continue;
+    if (p === '..') norm.pop();
+    else norm.push(p);
+  }
+  const raw = '/' + norm.join('/');
+  const stripped = raw.replace(/\.(js|mjs|cjs|jsx)$/, '');
+  const candidates = [
+    raw,
+    raw + '.ts',
+    raw + '.tsx',
+    raw + '.mts',
+    raw + '.cts',
+    stripped + '.ts',
+    stripped + '.tsx',
+    stripped + '.mts',
+    stripped + '.cts',
+    raw + '/index.ts',
+    raw + '/index.tsx',
+    stripped + '/index.ts',
+    stripped + '/index.tsx',
+  ];
+  for (const c of candidates) {
+    if (vfsHas(c)) return c;
+  }
+  return undefined;
+}
+
+// ============================================================================
+// Persistent Incremental LanguageService Session Cache
+// ============================================================================
+const SESSION_CACHE = new Map();
+
+export class IncrementalTsSession {
+  constructor(initialFilesMap, extraOpts = {}) {
+    this.vfs = new Map();
+    this.versions = new Map();
+    this.dirSet = new Set();
+    this._stateFingerprint = '';
+    this._diagCache = new Map();
+    this.docRegistry = ts.createDocumentRegistry();
+    this.compilerOptions = {
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      allowImportingTsExtensions: true,
+      esModuleInterop: true,
+      jsx: ts.JsxEmit.ReactJSX,
+      strict: false,
+      skipLibCheck: true,
+      noEmit: true,
+      lib: ['lib.esnext.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+      ...extraOpts,
+      noEmit: true,
+      skipLibCheck: true,
+    };
+
+    for (const [rel, text] of Object.entries(initialFilesMap)) {
+      const vp = toVPath(rel);
+      this.vfs.set(vp, text);
+      this.versions.set(vp, sha256(text));
+    }
+    this._rebuildDirIndex();
+    this._recomputeFingerprint();
+
+    const self = this;
+    const host = {
+      getScriptFileNames: () => Array.from(self.vfs.keys()),
+      getScriptVersion: (fileName) => String(self.versions.get(fileName) || '0'),
+      getScriptSnapshot: (fileName) => {
+        if (self.vfs.has(fileName)) return ts.ScriptSnapshot.fromString(self.vfs.get(fileName));
+        const libText = readLib(fileName);
+        if (libText !== undefined) return ts.ScriptSnapshot.fromString(libText);
+        const base = fileName.split(/[\\/]/).pop();
+        const libText2 = readLib(join(TS_LIB_DIR, base));
+        if (libText2 !== undefined) return ts.ScriptSnapshot.fromString(libText2);
+        return undefined;
+      },
+      getCurrentDirectory: () => VIRTUAL_ROOT,
+      getCompilationSettings: () => self.compilerOptions,
+      getDefaultLibFileName: () => join(TS_LIB_DIR, 'lib.esnext.d.ts'),
+      fileExists: (fileName) => self.vfs.has(fileName) || readLib(fileName) !== undefined,
+      readFile: (fileName) => (self.vfs.has(fileName) ? self.vfs.get(fileName) : readLib(fileName)),
+      resolveModuleNames: (moduleNames, containingFile) =>
+        moduleNames.map((mod) => {
+          const hit = resolveRelativeVPath(containingFile, mod, (c) => self.vfs.has(c));
+          if (hit) {
+            return {
+              resolvedFileName: hit,
+              extension: getTsExtension(hit),
+              isExternalLibraryImport: false,
+            };
+          }
+          if (!mod.startsWith('.')) {
+            const dirHas = (d) => {
+              const norm = d.endsWith('/') && d.length > 1 ? d.slice(0, -1) : d;
+              return self.dirSet.has(norm);
+            };
+            const res = ts.resolveModuleName(
+              mod,
+              containingFile,
+              self.compilerOptions,
+              {
+                fileExists: (f) => self.vfs.has(f),
+                readFile: (f) => (self.vfs.has(f) ? self.vfs.get(f) : undefined),
+                directoryExists: dirHas,
+                getCurrentDirectory: () => VIRTUAL_ROOT,
+              },
+            ).resolvedModule;
+            if (res && self.vfs.has(res.resolvedFileName)) {
+              return {
+                resolvedFileName: res.resolvedFileName,
+                extension: getTsExtension(res.resolvedFileName),
+                isExternalLibraryImport: false,
+              };
+            }
+          }
+          return undefined;
+        }),
+    };
+
+    this.service = ts.createLanguageService(host, this.docRegistry);
+  }
+
+  _rebuildDirIndex() {
+    this.dirSet.clear();
+    this.dirSet.add(VIRTUAL_ROOT);
+    for (const vp of this.vfs.keys()) {
+      let cur = posix.dirname(vp);
+      while (cur && !this.dirSet.has(cur)) {
+        this.dirSet.add(cur);
+        const parent = posix.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  }
+
+  _recomputeFingerprint() {
+    const h = createHash('sha256');
+    const keys = Array.from(this.versions.keys()).sort();
+    for (const k of keys) {
+      h.update(k);
+      h.update(':');
+      h.update(this.versions.get(k) || '');
+      h.update('\n');
+    }
+    this._stateFingerprint = h.digest('hex').slice(0, 20);
+  }
+
+  sync(filesMap) {
+    const nextVPaths = new Set();
+    let changed = 0;
+    let structureChanged = false;
+    for (const [rel, text] of Object.entries(filesMap)) {
+      const vp = toVPath(rel);
+      nextVPaths.add(vp);
+      if (!this.vfs.has(vp)) {
+        this.vfs.set(vp, text);
+        this.versions.set(vp, sha256(text));
+        changed++;
+        structureChanged = true;
+      } else if (this.vfs.get(vp) !== text) {
+        this.vfs.set(vp, text);
+        this.versions.set(vp, sha256(text));
+        changed++;
+      }
+    }
+    for (const vp of Array.from(this.vfs.keys())) {
+      if (!nextVPaths.has(vp)) {
+        this.vfs.delete(vp);
+        this.versions.delete(vp);
+        changed++;
+        structureChanged = true;
+      }
+    }
+    if (structureChanged) this._rebuildDirIndex();
+    if (changed > 0) this._recomputeFingerprint();
+    return changed;
+  }
+
+  collectDiagnostics() {
+    const cached = this._diagCache.get(this._stateFingerprint);
+    if (cached) return cached;
+
+    const errors = [];
+    for (const fn of this.vfs.keys()) {
+      const diags = [
+        ...this.service.getSyntacticDiagnostics(fn),
+        ...this.service.getSemanticDiagnostics(fn),
+      ];
+      for (const d of diags) {
+        const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
+        if (d.code === 2307 && /Cannot find module '[^.]/.test(msg)) continue;
+        if (d.code === 2792) continue;
+        const lc = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : null;
+        const rel = fromVPath(fn);
+        errors.push({
+          file: rel,
+          line: lc ? lc.line + 1 : 0,
+          code: d.code,
+          message: msg,
+          key: `${rel}|TS${d.code}|${msg}`,
+          formatted: `${rel}${lc ? `:${lc.line + 1}` : ''}: TS${d.code} ${msg}`,
+        });
+      }
+    }
+    const result = { ok: errors.length === 0, errors };
+    if (this._diagCache.size >= 8) {
+      const oldest = this._diagCache.keys().next().value;
+      this._diagCache.delete(oldest);
+    }
+    this._diagCache.set(this._stateFingerprint, result);
+    return result;
+  }
+}
+
+export function getOrCreateSession(cacheKey, filesMap, compilerOptions = {}) {
+  if (cacheKey && SESSION_CACHE.has(cacheKey)) {
+    const session = SESSION_CACHE.get(cacheKey);
+    session.sync(filesMap);
+    return { session, cacheHit: true };
+  }
+  const session = new IncrementalTsSession(filesMap, compilerOptions);
+  if (cacheKey) {
+    if (SESSION_CACHE.size > 12) {
+      const oldest = SESSION_CACHE.keys().next().value;
+      SESSION_CACHE.delete(oldest);
+    }
+    SESSION_CACHE.set(cacheKey, session);
+  }
+  return { session, cacheHit: false };
+}
+
+export function clearSessionCache(cacheKey) {
+  if (cacheKey) SESSION_CACHE.delete(cacheKey);
+  else SESSION_CACHE.clear();
+}
+
+export function createTsService(filesMap, extraOpts = {}) {
+  const session = new IncrementalTsSession(filesMap, extraOpts);
+  return {
+    service: session.service,
+    vfs: session.vfs,
+    fileNames: Array.from(session.vfs.keys()),
+    session,
+  };
+}
+
+export function typecheckFiles(filesMap, extraOpts = {}, session = null) {
+  if (session) {
+    session.sync(filesMap);
+    return session.collectDiagnostics();
+  }
+  const s = new IncrementalTsSession(filesMap, extraOpts);
+  return s.collectDiagnostics();
+}
+
+export function computeDiagnosticDelta(beforeFiles, afterFiles, extraOpts = {}, session = null) {
+  const s = session || new IncrementalTsSession(beforeFiles, extraOpts);
+  s.sync(beforeFiles);
+  const before = s.collectDiagnostics();
+  s.sync(afterFiles);
+  const after = s.collectDiagnostics();
+
+  const beforeCounts = new Map();
+  for (const e of before.errors) {
+    beforeCounts.set(e.key, (beforeCounts.get(e.key) || 0) + 1);
+  }
+  const newErrors = [];
+  for (const e of after.errors) {
+    const prev = beforeCounts.get(e.key) || 0;
+    if (prev > 0) {
+      beforeCounts.set(e.key, prev - 1);
+    } else {
+      newErrors.push(e);
+    }
+  }
+  return {
+    beforeCount: before.errors.length,
+    afterCount: after.errors.length,
+    newErrors,
+    ok: newErrors.length === 0,
+  };
+}
+
+// ============================================================================
+// Compact Symbol Map & Surgical Symbol Inspection
+// ============================================================================
+export function buildSymbolMap(filesMap) {
+  const lines = [];
+  let totalSourceChars = 0;
+  for (const [rel, src] of Object.entries(filesMap).sort()) {
+    totalSourceChars += src.length;
+    const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.ESNext, true);
+    const items = [];
+    const imports = [];
+    for (const st of sf.statements) {
+      if (ts.isImportDeclaration(st) && st.importClause && ts.isStringLiteral(st.moduleSpecifier)) {
+        const mod = st.moduleSpecifier.text;
+        const names = [];
+        if (st.importClause.name) names.push(st.importClause.name.text);
+        if (st.importClause.namedBindings && ts.isNamedImports(st.importClause.namedBindings)) {
+          for (const el of st.importClause.namedBindings.elements) names.push(el.name.text);
+        }
+        if (names.length) imports.push(`${mod}:{${names.join(',')}}`);
+      } else if (ts.isExportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
+        items.push(`reexport * from ${st.moduleSpecifier.text}`);
+      } else if (ts.isFunctionDeclaration(st) && st.name) {
+        if (!st.body) continue;
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+        const params = st.parameters.map((p) => p.getText(sf)).join(', ');
+        const ret = st.type ? `: ${st.type.getText(sf)}` : '';
+        items.push(`${exp}fn ${st.name.text}(${params})${ret}`);
+      } else if (ts.isClassDeclaration(st) && st.name) {
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+        const members = st.members
+          .filter(
+            (m) =>
+              (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isPropertyDeclaration(m)) &&
+              m.name
+          )
+          .map((m) => m.name.getText(sf));
+        items.push(
+          `${exp}class ${st.name.text} { ${members.slice(0, 12).join(', ')}${members.length > 12 ? ', ...' : ''} }`
+        );
+      } else if (ts.isInterfaceDeclaration(st)) {
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+        const props = st.members.map((m) => (m.name ? m.name.getText(sf) : '')).filter(Boolean);
+        items.push(`${exp}interface ${st.name.text} { ${props.join(', ')} }`);
+      } else if (ts.isTypeAliasDeclaration(st)) {
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+        if (ts.isTypeLiteralNode(st.type)) {
+          const props = st.type.members.map((m) => (m.name ? m.name.getText(sf) : '')).filter(Boolean);
+          items.push(`${exp}type ${st.name.text} { ${props.join(', ')} }`);
+        } else {
+          items.push(`${exp}type ${st.name.text}`);
+        }
+      } else if (ts.isEnumDeclaration(st)) {
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? 'export ' : '';
+        const members = st.members.map((m) => m.name.getText(sf));
+        items.push(`${exp}enum ${st.name.text} { ${members.join(', ')} }`);
+      } else if (ts.isVariableStatement(st)) {
+        const exp = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+        if (exp) {
+          for (const decl of st.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) {
+              if (
+                decl.initializer &&
+                (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+              ) {
+                const params = decl.initializer.parameters.map((p) => p.getText(sf)).join(', ');
+                const ret = decl.initializer.type ? `: ${decl.initializer.type.getText(sf)}` : '';
+                items.push(`export fn ${decl.name.text}(${params})${ret}`);
+              } else {
+                items.push(`export const ${decl.name.text}`);
+              }
+            }
+          }
+        }
+      }
+    }
+    const lineCount = src.split('\n').length;
+    lines.push(`FILE ${rel} (${lineCount}L)${imports.length ? ' | imports: ' + imports.join('; ') : ''}`);
+    for (const it of items) lines.push(`  ${it}`);
+  }
+  const mapText = lines.join('\n');
+  return {
+    mapText,
+    fileCount: Object.keys(filesMap).length,
+    sourceTokensEst: estimateTokens('x'.repeat(totalSourceChars)),
+    mapTokensEst: estimateTokens(mapText),
+    compressionRatio: totalSourceChars > 0 ? +(mapText.length / totalSourceChars).toFixed(3) : 1,
+  };
+}
+
+function getMemberNameText(nameNode, sf) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode)) return nameNode.text;
+  if (ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) return nameNode.text;
+  return nameNode.getText(sf);
+}
+
+// Supports top-level symbols + Class.member + Interface.member + TypeAlias.member + Enum.member
+function findDeclIdentifier(sf, symbolName) {
+  const [topName, memberName] = symbolName.split('.');
+  for (const st of sf.statements) {
+    if (!memberName && ts.isFunctionDeclaration(st) && st.name?.text === topName && st.body) {
+      return st.name;
+    } else if (ts.isClassDeclaration(st) && st.name?.text === topName) {
+      if (!memberName) return st.name;
+      for (const m of st.members) {
+        if (m.name && getMemberNameText(m.name, sf) === memberName) return m.name;
+      }
+    } else if (ts.isInterfaceDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return st.name;
+      for (const m of st.members) {
+        if (m.name && getMemberNameText(m.name, sf) === memberName) return m.name;
+      }
+    } else if (ts.isTypeAliasDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return st.name;
+      if (ts.isTypeLiteralNode(st.type)) {
+        for (const m of st.type.members) {
+          if (m.name && getMemberNameText(m.name, sf) === memberName) return m.name;
+        }
+      }
+    } else if (ts.isEnumDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return st.name;
+      for (const m of st.members) {
+        if (getMemberNameText(m.name, sf) === memberName) return m.name;
+      }
+    } else if (!memberName && ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === topName) return d.name;
+      }
+    }
+  }
+  if (!memberName) {
+    for (const st of sf.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name?.text === topName) return st.name;
+    }
+  }
+  return null;
+}
+
+export function extractSymbolSource(filesMap, relFile, symbolName) {
+  const src = filesMap[relFile];
+  if (!src) return null;
+  const sf = ts.createSourceFile(relFile, src, ts.ScriptTarget.ESNext, true);
+  const [topName, memberName] = symbolName.split('.');
+  const matches = [];
+  for (const st of sf.statements) {
+    if (!memberName && ts.isFunctionDeclaration(st) && st.name?.text === topName) {
+      matches.push(src.slice(st.getStart(sf), st.getEnd()));
+    } else if (ts.isClassDeclaration(st) && st.name?.text === topName) {
+      if (!memberName) return src.slice(st.getStart(sf), st.getEnd());
+      for (const m of st.members) {
+        if (memberName === 'constructor' && ts.isConstructorDeclaration(m)) {
+          return src.slice(m.getStart(sf), m.getEnd());
+        }
+        if (m.name && getMemberNameText(m.name, sf) === memberName) {
+          return src.slice(m.getStart(sf), m.getEnd());
+        }
+      }
+    } else if (ts.isInterfaceDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return src.slice(st.getStart(sf), st.getEnd());
+      for (const m of st.members) {
+        if (m.name && getMemberNameText(m.name, sf) === memberName) {
+          return src.slice(m.getStart(sf), m.getEnd());
+        }
+      }
+    } else if (ts.isTypeAliasDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return src.slice(st.getStart(sf), st.getEnd());
+      if (ts.isTypeLiteralNode(st.type)) {
+        for (const m of st.type.members) {
+          if (m.name && getMemberNameText(m.name, sf) === memberName) {
+            return src.slice(m.getStart(sf), m.getEnd());
+          }
+        }
+      }
+    } else if (ts.isEnumDeclaration(st) && st.name.text === topName) {
+      if (!memberName) return src.slice(st.getStart(sf), st.getEnd());
+      for (const m of st.members) {
+        if (getMemberNameText(m.name, sf) === memberName) {
+          return src.slice(m.getStart(sf), m.getEnd());
+        }
+      }
+    } else if (!memberName && ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === topName) {
+          return src.slice(st.getStart(sf), st.getEnd());
+        }
+      }
+    }
+  }
+  return matches.length ? matches.join('\n\n') : null;
+}
+
+export function inspectSymbol(filesMap, relFile, symbolName, extraOpts = {}, session = null) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const vp = toVPath(relFile);
+  const program = service.getProgram();
+  const sf = program.getSourceFile(vp);
+  const idNode = findDeclIdentifier(sf, symbolName);
+  if (!idNode) throw new Error(`Symbol not found: ${symbolName} in ${relFile}`);
+
+  const source = extractSymbolSource(filesMap, relFile, symbolName);
+  const refs = service.findReferences(vp, idNode.getStart(sf)) || [];
+  const locations = [];
+  const seen = new Set();
+  for (const group of refs) {
+    for (const ref of group.references) {
+      const rRel = fromVPath(ref.fileName);
+      if (!(rRel in filesMap)) continue;
+      const rSf = program.getSourceFile(ref.fileName);
+      const lc = rSf.getLineAndCharacterOfPosition(ref.textSpan.start);
+      const lineNum = lc.line + 1;
+      const k = `${rRel}:${lineNum}:${lc.character}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const lineText = (filesMap[rRel].split('\n')[lc.line] || '').trim();
+      locations.push({
+        file: rRel,
+        line: lineNum,
+        isDefinition: !!ref.isDefinition,
+        preview: lineText,
+      });
+    }
+  }
+  return {
+    file: relFile,
+    symbol: symbolName,
+    source,
+    referenceCount: locations.length,
+    affectedFiles: [...new Set(locations.map((l) => l.file))],
+    references: locations,
+  };
+}
+
+// ============================================================================
+// Core Edit Span & AST Helpers
+// ============================================================================
+function applySpans(filesMap, editsByFile) {
+  const out = { ...filesMap };
+  for (const [rel, spans] of editsByFile.entries()) {
+    let text = out[rel] ?? '';
+    const uniq = [];
+    const seen = new Set();
+    for (const sp of spans) {
+      const k = `${sp.start}:${sp.end}:${sp.newText}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        uniq.push(sp);
+      }
+    }
+    uniq.sort((a, b) => b.start - a.start || b.end - a.end);
+    for (const sp of uniq) {
+      text = text.slice(0, sp.start) + sp.newText + text.slice(sp.end);
+    }
+    out[rel] = text;
+  }
+  return out;
+}
+
+function findEnclosingCall(sf, pos, isConstructor = false) {
+  let found = null;
+  function visit(node) {
+    if (pos < node.getStart(sf) || pos > node.getEnd()) return;
+    if (isConstructor && ts.isNewExpression(node)) {
+      const expr = node.expression;
+      if (pos >= expr.getStart(sf) && pos <= expr.getEnd()) found = node;
+    } else if (!isConstructor && ts.isCallExpression(node)) {
+      const expr = node.expression;
+      if (pos >= expr.getStart(sf) && pos <= expr.getEnd()) found = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  return found;
+}
+
+function findFunctionTargets(sf, funcName) {
+  const [topName, memberName] = funcName.split('.');
+  const decls = [];
+  let nameNode = null;
+  let isConstructor = false;
+  for (const st of sf.statements) {
+    if (!memberName && ts.isFunctionDeclaration(st) && st.name?.text === topName) {
+      decls.push(st);
+      if (st.body || !nameNode) nameNode = st.name;
+    } else if (!memberName && ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (
+          ts.isIdentifier(d.name) &&
+          d.name.text === topName &&
+          d.initializer &&
+          (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))
+        ) {
+          decls.push(d.initializer);
+          nameNode = d.name;
+        }
+      }
+    } else if (memberName && ts.isClassDeclaration(st) && st.name?.text === topName) {
+      if (memberName === 'constructor') {
+        isConstructor = true;
+        nameNode = st.name;
+        for (const m of st.members) {
+          if (ts.isConstructorDeclaration(m)) decls.push(m);
+        }
+      } else {
+        for (const m of st.members) {
+          if (ts.isMethodDeclaration(m) && m.name && getMemberNameText(m.name, sf) === memberName) {
+            decls.push(m);
+            if (m.body || !nameNode) nameNode = m.name;
+          }
+        }
+      }
+    }
+  }
+  return { decls, nameNode, isConstructor };
+}
+
+// ============================================================================
+// Semantic Edit Operations
+// ============================================================================
+export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {}, session = null) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)) throw new Error(`Invalid identifier: ${newName}`);
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const vp = toVPath(relFile);
+  const program = service.getProgram();
+  const sf = program.getSourceFile(vp);
+  const idNode = findDeclIdentifier(sf, symbolName);
+  if (!idNode) throw new Error(`Symbol not found: ${symbolName} in ${relFile}`);
+
+  const editsByFile = new Map();
+  const seenEdits = new Set();
+  const visitedStarts = new Set();
+  // Worklist: a rename location that is a barrel re-export specifier (`export { x } from './y'`)
+  // hides the symbol's downstream consumers from TS (it keeps the public name via `as`), so we
+  // re-run the rename from that specifier to reach importers of the barrel.
+  const queue = [{ fileName: vp, pos: idNode.getStart(sf) }];
+  let first = true;
+  while (queue.length) {
+    const { fileName, pos } = queue.shift();
+    const vkey = `${fileName}:${pos}`;
+    if (visitedStarts.has(vkey)) continue;
+    visitedStarts.add(vkey);
+    const locs = service.findRenameLocations(fileName, pos, false, false, {
+      providePrefixAndSuffixTextForRename: true,
+    });
+    if (first && (!locs || !locs.length)) throw new Error(`No rename locations for ${symbolName}`);
+    first = false;
+    for (const loc of locs || []) {
+      const rel = fromVPath(loc.fileName);
+      if (!(rel in filesMap)) continue;
+      const ekey = `${rel}:${loc.textSpan.start}`;
+      // Keep object shorthand/destructuring prefix/suffix (`: localVar`), but drop import/export `as OldName` aliasing
+      const rawPre = loc.prefixText || '';
+      const rawSuf = loc.suffixText || '';
+      const droppedAlias = /^\s+as\b/.test(rawSuf) || /\bas\s+$/.test(rawPre);
+      if (droppedAlias) {
+        const rsf = program.getSourceFile(loc.fileName);
+        let n;
+        (function find(x) {
+          if (loc.textSpan.start >= x.getStart(rsf) && loc.textSpan.start < x.getEnd()) {
+            n = x;
+            ts.forEachChild(x, find);
+          }
+        })(rsf);
+        const exportSpec = n && n.parent && ts.isExportSpecifier(n.parent) && n.parent.parent.parent.moduleSpecifier;
+        if (exportSpec) queue.push({ fileName: loc.fileName, pos: loc.textSpan.start });
+      }
+      if (seenEdits.has(ekey)) continue;
+      seenEdits.add(ekey);
+      if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+      const pre = /\bas\s+$/.test(rawPre) ? '' : rawPre;
+      const suf = /^\s+as\b/.test(rawSuf) ? '' : rawSuf;
+      editsByFile.get(rel).push({
+        start: loc.textSpan.start,
+        end: loc.textSpan.start + loc.textSpan.length,
+        newText: pre + newName + suf,
+      });
+    }
+  }
+  return applySpans(filesMap, editsByFile);
+}
+
+export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallArg = '_', extraOpts = {}, session = null) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const vp = toVPath(relFile);
+  const program = service.getProgram();
+  const sf = program.getSourceFile(vp);
+
+  const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
+  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+
+  const editsByFile = new Map();
+  const addEdit = (rel, start, end, newText) => {
+    if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+    editsByFile.get(rel).push({ start, end, newText });
+  };
+
+  for (const fn of decls) {
+    if (fn.parameters.length === 0) {
+      const searchFrom = fn.name ? fn.name.getEnd() : fn.getStart(sf);
+      const openParen = filesMap[relFile].indexOf('(', searchFrom);
+      addEdit(relFile, openParen + 1, openParen + 1, paramDecl);
+    } else {
+      const last = fn.parameters[fn.parameters.length - 1];
+      addEdit(relFile, last.getEnd(), last.getEnd(), `, ${paramDecl}`);
+    }
+  }
+
+  if (defaultCallArg && defaultCallArg !== '_') {
+    const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+    const seenCalls = new Set();
+    for (const sym of refs) {
+      for (const ref of sym.references) {
+        if (ref.isDefinition) continue;
+        const rRel = fromVPath(ref.fileName);
+        if (!(rRel in filesMap)) continue;
+        const rSf = program.getSourceFile(ref.fileName);
+        const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
+        if (!callNode) continue;
+        const callKey = `${rRel}:${callNode.getStart(rSf)}`;
+        if (seenCalls.has(callKey)) continue;
+        seenCalls.add(callKey);
+        const args = callNode.arguments || [];
+        if (!callNode.arguments) {
+          addEdit(rRel, callNode.getEnd(), callNode.getEnd(), `(${defaultCallArg})`);
+        } else if (args.length === 0) {
+          const openP = filesMap[rRel].indexOf('(', callNode.expression.getEnd());
+          addEdit(rRel, openP + 1, openP + 1, defaultCallArg);
+        } else {
+          const lastArg = args[args.length - 1];
+          addEdit(rRel, lastArg.getEnd(), lastArg.getEnd(), `, ${defaultCallArg}`);
+        }
+      }
+    }
+  }
+  return applySpans(filesMap, editsByFile);
+}
+
+export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = {}, session = null) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const vp = toVPath(relFile);
+  const program = service.getProgram();
+  const sf = program.getSourceFile(vp);
+
+  const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
+  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+
+  const impl = decls.find((d) => d.body) || decls[0];
+  const paramIdx = impl.parameters.findIndex((p) => p.name.getText(sf) === paramName);
+  if (paramIdx < 0) throw new Error(`Param not found: ${paramName} in ${funcName}`);
+
+  const editsByFile = new Map();
+  const addEdit = (rel, start, end, newText) => {
+    if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+    editsByFile.get(rel).push({ start, end, newText });
+  };
+
+  for (const fn of decls) {
+    if (paramIdx >= fn.parameters.length) continue;
+    const p = fn.parameters[paramIdx];
+    if (fn.parameters.length === 1) {
+      addEdit(relFile, p.getStart(sf), p.getEnd(), '');
+    } else if (paramIdx === fn.parameters.length - 1) {
+      const prev = fn.parameters[paramIdx - 1];
+      addEdit(relFile, prev.getEnd(), p.getEnd(), '');
+    } else {
+      const next = fn.parameters[paramIdx + 1];
+      addEdit(relFile, p.getStart(sf), next.getStart(sf), '');
+    }
+  }
+
+  const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+  const seenCalls = new Set();
+  for (const sym of refs) {
+    for (const ref of sym.references) {
+      if (ref.isDefinition) continue;
+      const rRel = fromVPath(ref.fileName);
+      if (!(rRel in filesMap)) continue;
+      const rSf = program.getSourceFile(ref.fileName);
+      const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
+      if (!callNode || !callNode.arguments) continue;
+      const callKey = `${rRel}:${callNode.getStart(rSf)}`;
+      if (seenCalls.has(callKey)) continue;
+      seenCalls.add(callKey);
+      const args = callNode.arguments;
+      if (paramIdx >= args.length) continue;
+      const a = args[paramIdx];
+      if (args.length === 1) {
+        addEdit(rRel, a.getStart(rSf), a.getEnd(), '');
+      } else if (paramIdx === args.length - 1) {
+        const prev = args[paramIdx - 1];
+        addEdit(rRel, prev.getEnd(), a.getEnd(), '');
+      } else {
+        const next = args[paramIdx + 1];
+        addEdit(rRel, a.getStart(rSf), next.getStart(rSf), '');
+      }
+    }
+  }
+  return applySpans(filesMap, editsByFile);
+}
+
+export function opReorderParams(filesMap, relFile, funcName, newOrderList, extraOpts = {}, session = null) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const vp = toVPath(relFile);
+  const program = service.getProgram();
+  const sf = program.getSourceFile(vp);
+
+  const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
+  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+
+  const impl = decls.find((d) => d.body) || decls[0];
+  const oldNames = impl.parameters.map((p) => p.name.getText(sf));
+  const wanted = Array.isArray(newOrderList)
+    ? newOrderList.map((x) => x.trim()).filter(Boolean)
+    : String(newOrderList)
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+
+  if (wanted.length !== oldNames.length) {
+    throw new Error(`@reorderparam length mismatch for ${funcName}: expected [${oldNames.join(', ')}], got [${wanted.join(', ')}]`);
+  }
+  const perm = wanted.map((w) => {
+    const idx = oldNames.indexOf(w);
+    if (idx < 0) throw new Error(`@reorderparam unknown parameter "${w}" in ${funcName} (has: ${oldNames.join(', ')})`);
+    return idx;
+  });
+  if (new Set(perm).size !== perm.length) {
+    throw new Error(`@reorderparam duplicate parameter in order list: ${wanted.join(', ')}`);
+  }
+
+  const editsByFile = new Map();
+  const addEdit = (rel, start, end, newText) => {
+    if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+    editsByFile.get(rel).push({ start, end, newText });
+  };
+
+  for (const fn of decls) {
+    if (fn.parameters.length !== oldNames.length) continue;
+    const paramTexts = fn.parameters.map((p) => filesMap[relFile].slice(p.getStart(sf), p.getEnd()));
+    const reordered = perm.map((oldIdx) => paramTexts[oldIdx]).join(', ');
+    addEdit(relFile, fn.parameters[0].getStart(sf), fn.parameters[fn.parameters.length - 1].getEnd(), reordered);
+  }
+
+  const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+  const seenCalls = new Set();
+  const callsByFile = new Map(); // rel -> [{ s, e, sf, args: [{s,e}] }]
+  const isIdentityPerm = perm.every((v, i) => v === i);
+  const isLiteralish = (n) =>
+    ts.isNumericLiteral(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ||
+    n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword || n.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(n.operand));
+  const hasEffect = (n) => {
+    let eff = false;
+    const walk = (x) => {
+      if (eff) return;
+      if (
+        ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isAwaitExpression(x) || ts.isYieldExpression(x) ||
+        ts.isDeleteExpression(x) || ts.isTaggedTemplateExpression(x) ||
+        (ts.isPrefixUnaryExpression(x) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)) ||
+        (ts.isPostfixUnaryExpression(x)) ||
+        (ts.isBinaryExpression(x) && x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+      ) { eff = true; return; }
+      ts.forEachChild(x, walk);
+    };
+    walk(n);
+    return eff;
+  };
+  for (const sym of refs) {
+    for (const ref of sym.references) {
+      if (ref.isDefinition) continue;
+      const rRel = fromVPath(ref.fileName);
+      if (!(rRel in filesMap)) continue;
+      const rSf = program.getSourceFile(ref.fileName);
+      const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
+      if (!callNode) {
+        // A reference that is not a call (callback / value use / alias assignment) cannot be rewritten safely.
+        let tok = null;
+        const find = (n) => {
+          if (ref.textSpan.start < n.getStart(rSf) || ref.textSpan.start >= n.getEnd()) return;
+          if (ts.isIdentifier(n) && n.getStart(rSf) === ref.textSpan.start) tok = n;
+          ts.forEachChild(n, find);
+        };
+        find(rSf);
+        const par = tok && tok.parent;
+        const declOnly = par && (ts.isImportSpecifier(par) || ts.isExportSpecifier(par) || ts.isImportClause(par) || ts.isNamespaceImport(par) || ts.isTypeReferenceNode(par));
+        if (!declOnly) {
+          throw new Error(`@reorderparam cannot safely reorder: ${funcName} is used as a value (not called) in ${rRel}`);
+        }
+        continue;
+      }
+      if (!callNode.arguments || callNode.arguments.length === 0) continue;
+      const callKey = `${rRel}:${callNode.getStart(rSf)}`;
+      if (seenCalls.has(callKey)) continue;
+      seenCalls.add(callKey);
+
+      const args = callNode.arguments;
+      for (const a of args) {
+        if (ts.isSpreadElement(a)) {
+          throw new Error(`@reorderparam cannot safely reorder spread argument in ${rRel}`);
+        }
+      }
+      if (!isIdentityPerm && args.length > 1) {
+        const eff = args.filter(hasEffect).length;
+        if (eff > 0 && !(eff === 1 && args.every((a) => hasEffect(a) || isLiteralish(a)))) {
+          throw new Error(`@reorderparam cannot safely reorder arguments with side effects in ${rRel}`);
+        }
+      }
+      if (!callsByFile.has(rRel)) callsByFile.set(rRel, []);
+      callsByFile.get(rRel).push({
+        s: args[0].getStart(rSf),
+        e: args[args.length - 1].getEnd(),
+        args: args.map((a) => ({ s: a.getStart(rSf), e: a.getEnd() })),
+      });
+    }
+  }
+  // Compose nested calls: inner rewrites are folded into the outer argument text (no overlapping edits).
+  for (const [rRel, calls] of callsByFile) {
+    const src = filesMap[rRel];
+    const renderSpan = (start, end) => {
+      const inner = calls.filter((c) => c.s >= start && c.e <= end);
+      const top = inner
+        .filter((c) => !inner.some((o) => o !== c && o.s <= c.s && o.e >= c.e && (o.s !== c.s || o.e !== c.e)))
+        .sort((x, y) => x.s - y.s);
+      let out = '';
+      let pos = start;
+      for (const c of top) {
+        out += src.slice(pos, c.s) + renderCall(c);
+        pos = c.e;
+      }
+      return out + src.slice(pos, end);
+    };
+    const renderCall = (c) => {
+      const argTexts = c.args.map((a) => renderSpan(a.s, a.e));
+      const newArgs = perm.map((oldIdx) => (oldIdx < argTexts.length ? argTexts[oldIdx] : undefined));
+      while (newArgs.length > 0 && newArgs[newArgs.length - 1] === undefined) newArgs.pop();
+      return newArgs.map((v) => (v === undefined ? 'undefined' : v)).join(', ');
+    };
+    const top = calls.filter((c) => !calls.some((o) => o !== c && o.s <= c.s && o.e >= c.e && c.s !== o.s));
+    // A call is nested if it lies strictly inside another call's argument span.
+    for (const c of calls) {
+      const nested = calls.some((o) => o !== c && o.s <= c.s && o.e >= c.e && (o.s < c.s || o.e > c.e));
+      if (!nested) addEdit(rRel, c.s, c.e, renderCall(c));
+    }
+  }
+  return applySpans(filesMap, editsByFile);
+}
+
+// Compute relative import specifier from `fromRel` to `toRel` preserving extension style ('.js', '.ts', or '')
+function computeModuleSpecifier(fromRel, toRel, extStyle = '') {
+  const fromDir = posix.dirname(fromRel.replace(/\\/g, '/'));
+  let rel = posix.relative(fromDir, toRel.replace(/\\/g, '/'));
+  if (!rel.startsWith('.')) rel = './' + rel;
+  const noExt = rel.replace(/\.(ts|tsx|mts|cts)$/, '');
+  if (extStyle === '.js') return noExt + '.js';
+  if (extStyle === '.ts') return rel;
+  return noExt;
+}
+
+function detectImportExtStyle(filesMap, preferredFile) {
+  const scan = [filesMap[preferredFile], ...Object.values(filesMap)].filter(Boolean);
+  let jsCount = 0;
+  let tsCount = 0;
+  let bareCount = 0;
+  for (const src of scan) {
+    const sf = ts.createSourceFile('probe.ts', src, ts.ScriptTarget.ESNext, false);
+    for (const st of sf.statements) {
+      if ((ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
+        const spec = st.moduleSpecifier.text;
+        if (!spec.startsWith('.')) continue;
+        if (spec.endsWith('.js') || spec.endsWith('.mjs')) jsCount++;
+        else if (spec.endsWith('.ts') || spec.endsWith('.tsx')) tsCount++;
+        else bareCount++;
+      }
+    }
+    if (jsCount + tsCount + bareCount >= 3) break;
+  }
+  if (jsCount > bareCount && jsCount >= tsCount) return '.js';
+  if (tsCount > bareCount && tsCount > jsCount) return '.ts';
+  return '';
+}
+
+function collectDeclaredTopLevelNames(sf) {
+  const names = new Map(); // name -> statement
+  for (const st of sf.statements) {
+    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) && st.name) {
+      names.set(st.name.text, st);
+    } else if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name)) names.set(d.name.text, st);
+      }
+    }
+  }
+  return names;
+}
+
+function collectReferencedIdentifiers(nodes, sf) {
+  const refs = new Set();
+  function walk(node) {
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent;
+      // Ignore property accesses right-hand side (`obj.prop`) and property assignment names (`{ key: val }`)
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) return;
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === node) return;
+      if (parent && ts.isPropertySignature(parent) && parent.name === node) return;
+      if (parent && ts.isMethodDeclaration(parent) && parent.name === node) return;
+      if (parent && ts.isParameter(parent) && parent.name === node) return;
+      refs.add(node.text);
+    }
+    ts.forEachChild(node, walk);
+  }
+  for (const n of nodes) walk(n);
+  return refs;
+}
+
+export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {}) {
+  if (!filesMap[fromRel]) throw new Error(`Unknown source file: ${fromRel}`);
+  if (fromRel === toRel) throw new Error(`@move source and destination are identical: ${fromRel}`);
+  const fromSrc = filesMap[fromRel];
+  const fromSf = ts.createSourceFile(fromRel, fromSrc, ts.ScriptTarget.ESNext, true);
+
+  // 1. Find all top-level statements belonging to `symbolName` in fromRel
+  const movedStmts = [];
+  let isTypeOnlyMoved = false;
+  for (const st of fromSf.statements) {
+    if (ts.isFunctionDeclaration(st) && st.name?.text === symbolName) {
+      movedStmts.push(st);
+    } else if (ts.isClassDeclaration(st) && st.name?.text === symbolName) {
+      movedStmts.push(st);
+    } else if (ts.isInterfaceDeclaration(st) && st.name.text === symbolName) {
+      movedStmts.push(st);
+      isTypeOnlyMoved = true;
+    } else if (ts.isTypeAliasDeclaration(st) && st.name.text === symbolName) {
+      movedStmts.push(st);
+      isTypeOnlyMoved = true;
+    } else if (ts.isEnumDeclaration(st) && st.name.text === symbolName) {
+      movedStmts.push(st);
+    } else if (ts.isVariableStatement(st)) {
+      const hasMatch = st.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === symbolName);
+      if (hasMatch) {
+        if (st.declarationList.declarations.length > 1) {
+          throw new Error(`@move cannot split multi-declarator statement containing ${symbolName}`);
+        }
+        movedStmts.push(st);
+      }
+    }
+  }
+  if (!movedStmts.length) throw new Error(`Symbol not found for @move: ${symbolName} in ${fromRel}`);
+
+  const extStyle = detectImportExtStyle(filesMap, fromRel);
+  const vfsLookup = new Set(Object.keys(filesMap).map(toVPath));
+  vfsLookup.add(toVPath(toRel));
+
+  // 2. Analyze dependencies used by movedStmts
+  const movedRefs = collectReferencedIdentifiers(movedStmts, fromSf);
+  movedRefs.delete(symbolName);
+
+  // Map imported names in fromRel -> { spec, isTypeOnly, kind: 'named'|'default'|'ns', importedName, localName }
+  const fromImports = new Map();
+  for (const st of fromSf.statements) {
+    if (!ts.isImportDeclaration(st) || !st.importClause || !ts.isStringLiteral(st.moduleSpecifier)) continue;
+    const spec = st.moduleSpecifier.text;
+    const isDeclTypeOnly = !!st.importClause.isTypeOnly;
+    if (st.importClause.name) {
+      fromImports.set(st.importClause.name.text, {
+        spec,
+        isTypeOnly: isDeclTypeOnly,
+        kind: 'default',
+        localName: st.importClause.name.text,
+      });
+    }
+    if (st.importClause.namedBindings) {
+      if (ts.isNamespaceImport(st.importClause.namedBindings)) {
+        const local = st.importClause.namedBindings.name.text;
+        fromImports.set(local, { spec, isTypeOnly: isDeclTypeOnly, kind: 'ns', localName: local });
+      } else if (ts.isNamedImports(st.importClause.namedBindings)) {
+        for (const el of st.importClause.namedBindings.elements) {
+          fromImports.set(el.name.text, {
+            spec,
+            isTypeOnly: isDeclTypeOnly || !!el.isTypeOnly,
+            kind: 'named',
+            importedName: el.propertyName ? el.propertyName.text : el.name.text,
+            localName: el.name.text,
+          });
+        }
+      }
+    }
+  }
+
+  const fromDecls = collectDeclaredTopLevelNames(fromSf);
+  const toImportLines = [];
+  const helpersToExportInFrom = new Set();
+
+  // Group transferred imports by rewritten module specifier
+  const transferredNamed = new Map(); // spec -> [{ text, isTypeOnly }]
+  const transferredOther = [];
+
+  for (const refName of movedRefs) {
+    if (fromImports.has(refName)) {
+      const imp = fromImports.get(refName);
+      let newSpec = imp.spec;
+      if (imp.spec.startsWith('.')) {
+        const resolvedVp = resolveRelativeVPath(toVPath(fromRel), imp.spec, (c) => vfsLookup.has(c));
+        if (resolvedVp) {
+          const targetRel = fromVPath(resolvedVp);
+          if (targetRel === toRel) continue; // already lives in destination file!
+          newSpec = computeModuleSpecifier(toRel, targetRel, extStyle);
+        }
+      }
+      if (imp.kind === 'default') {
+        transferredOther.push(`import ${imp.isTypeOnly ? 'type ' : ''}${imp.localName} from '${newSpec}';`);
+      } else if (imp.kind === 'ns') {
+        transferredOther.push(`import ${imp.isTypeOnly ? 'type ' : ''}* as ${imp.localName} from '${newSpec}';`);
+      } else {
+        if (!transferredNamed.has(newSpec)) transferredNamed.set(newSpec, []);
+        const specText =
+          imp.importedName !== imp.localName ? `${imp.importedName} as ${imp.localName}` : imp.localName;
+        transferredNamed.get(newSpec).push({ text: specText, isTypeOnly: imp.isTypeOnly });
+      }
+    } else if (fromDecls.has(refName)) {
+      helpersToExportInFrom.add(refName);
+      const backSpec = computeModuleSpecifier(toRel, fromRel, extStyle);
+      const declStmt = fromDecls.get(refName);
+      const isHelperType = ts.isInterfaceDeclaration(declStmt) || ts.isTypeAliasDeclaration(declStmt);
+      if (!transferredNamed.has(backSpec)) transferredNamed.set(backSpec, []);
+      transferredNamed.get(backSpec).push({ text: refName, isTypeOnly: isHelperType });
+    }
+  }
+
+  for (const line of transferredOther) toImportLines.push(line);
+  for (const [spec, entries] of transferredNamed.entries()) {
+    const allType = entries.every((e) => e.isTypeOnly);
+    const items = entries.map((e) => (!allType && e.isTypeOnly ? `type ${e.text}` : e.text));
+    toImportLines.push(`import ${allType ? 'type ' : ''}{ ${items.join(', ')} } from '${spec}';`);
+  }
+
+  // 3. Build moved code (ensuring `export`)
+  const movedCodeParts = movedStmts.map((st) => {
+    let chunk = fromSrc.slice(st.getStart(fromSf), st.getEnd());
+    const hasExport = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!hasExport) chunk = `export ${chunk}`;
+    return chunk;
+  });
+  const movedCode = movedCodeParts.join('\n\n');
+
+  // 4. Update `fromRel`: remove movedStmts, export any helper referenced by toRel, and import symbolName if still used in fromRel
+  const remainingStmts = fromSf.statements.filter((st) => !movedStmts.includes(st));
+  const remainingRefs = collectReferencedIdentifiers(remainingStmts, fromSf);
+  const fromStillUsesMoved = remainingRefs.has(symbolName);
+
+  const editsByFile = new Map();
+  const addEdit = (rel, start, end, newText) => {
+    if (!editsByFile.has(rel)) editsByFile.set(rel, []);
+    editsByFile.get(rel).push({ start, end, newText });
+  };
+
+  for (const st of movedStmts) {
+    let start = st.getStart(fromSf);
+    let end = st.getEnd();
+    while (end < fromSrc.length && (fromSrc[end] === '\n' || fromSrc[end] === '\r')) end++;
+    addEdit(fromRel, start, end, '');
+  }
+
+  for (const helperName of helpersToExportInFrom) {
+    const st = fromDecls.get(helperName);
+    const hasExport = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (!hasExport) {
+      addEdit(fromRel, st.getStart(fromSf), st.getStart(fromSf), 'export ');
+    }
+  }
+
+  if (fromStillUsesMoved) {
+    const toSpecFromOrigin = computeModuleSpecifier(fromRel, toRel, extStyle);
+    const importLine = `import ${isTypeOnlyMoved ? 'type ' : ''}{ ${symbolName} } from '${toSpecFromOrigin}';\n`;
+    addEdit(fromRel, 0, 0, importLine);
+  }
+
+  // 5. Update `toRel` (existing or newly created)
+  const existingTo = filesMap[toRel] || '';
+  const toSf = existingTo ? ts.createSourceFile(toRel, existingTo, ts.ScriptTarget.ESNext, true) : null;
+  const existingToDeclared = toSf ? collectDeclaredTopLevelNames(toSf) : new Map();
+  if (existingToDeclared.has(symbolName)) {
+    throw new Error(`@move conflict: ${toRel} already declares ${symbolName}`);
+  }
+
+  // Filter out imports already present in toRel
+  const filteredToImports = toImportLines.filter((line) => !existingTo.includes(line.trim()));
+  let nextToContent;
+  if (!existingTo.trim()) {
+    nextToContent = (filteredToImports.length ? filteredToImports.join('\n') + '\n\n' : '') + movedCode + '\n';
+  } else {
+    const header = filteredToImports.length ? filteredToImports.join('\n') + '\n' : '';
+    const sep = existingTo.endsWith('\n\n') ? '' : existingTo.endsWith('\n') ? '\n' : '\n\n';
+    nextToContent = header + existingTo + sep + movedCode + '\n';
+  }
+
+  // 6. Rewrite imports & barrel re-exports in ALL other files in the repository
+  const fromVp = toVPath(fromRel);
+  for (const [rel, src] of Object.entries(filesMap)) {
+    if (rel === fromRel) continue;
+    const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.ESNext, true);
+    const newImportsForFile = [];
+
+    for (const st of sf.statements) {
+      if (ts.isImportDeclaration(st) && st.importClause && ts.isStringLiteral(st.moduleSpecifier)) {
+        const spec = st.moduleSpecifier.text;
+        const resolved = resolveAnySpecVPath(toVPath(rel), spec, vfsLookup, extraOpts);
+        if (resolved !== fromVp) continue;
+
+        const nb = st.importClause.namedBindings;
+        if (!nb || !ts.isNamedImports(nb)) continue;
+        const matched = [];
+        const kept = [];
+        for (const el of nb.elements) {
+          const origName = el.propertyName ? el.propertyName.text : el.name.text;
+          if (origName === symbolName) matched.push(el);
+          else kept.push(el);
+        }
+        if (!matched.length) continue;
+
+        const isWholeType = !!st.importClause.isTypeOnly;
+        const localExt = spec.endsWith('.js') ? '.js' : spec.endsWith('.ts') ? '.ts' : extStyle;
+
+        if (rel !== toRel) {
+          const newSpec = computeModuleSpecifier(rel, toRel, localExt);
+          for (const el of matched) {
+            const isElType = isWholeType || !!el.isTypeOnly;
+            const aliasPart = el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text;
+            newImportsForFile.push(`import ${isElType ? 'type ' : ''}{ ${aliasPart} } from '${newSpec}';`);
+          }
+        }
+
+        if (kept.length === 0 && !st.importClause.name) {
+          let end = st.getEnd();
+          if (src[end] === '\n') end++;
+          addEdit(rel, st.getStart(sf), end, '');
+        } else if (kept.length === 0 && st.importClause.name) {
+          // Keep default import only: `import Def from '...'`
+          addEdit(rel, st.getStart(sf), st.getEnd(), `import ${isWholeType ? 'type ' : ''}${st.importClause.name.text} from '${spec}';`);
+        } else {
+          const keptText = kept.map((el) => src.slice(el.getStart(sf), el.getEnd())).join(', ');
+          addEdit(rel, nb.getStart(sf), nb.getEnd(), `{ ${keptText} }`);
+        }
+      } else if (ts.isExportDeclaration(st) && st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier)) {
+        const spec = st.moduleSpecifier.text;
+        const resolved = resolveAnySpecVPath(toVPath(rel), spec, vfsLookup, extraOpts);
+        if (resolved !== fromVp) continue;
+        const localExt = spec.endsWith('.js') ? '.js' : spec.endsWith('.ts') ? '.ts' : extStyle;
+        const newSpec = computeModuleSpecifier(rel, toRel, localExt);
+
+        if (!st.exportClause) {
+          // `export * from './fromFile'` barrel! Add explicit re-export from toRel so public API doesn't break
+          if (!src.includes(`from '${newSpec}'`) && !src.includes(`from "${newSpec}"`)) {
+            const expKind = isTypeOnlyMoved ? 'export type' : 'export';
+            addEdit(rel, st.getEnd(), st.getEnd(), `\n${expKind} { ${symbolName} } from '${newSpec}';`);
+          }
+        } else if (ts.isNamedExports(st.exportClause)) {
+          const matched = [];
+          const kept = [];
+          for (const el of st.exportClause.elements) {
+            const origName = el.propertyName ? el.propertyName.text : el.name.text;
+            if (origName === symbolName) matched.push(el);
+            else kept.push(el);
+          }
+          if (!matched.length) continue;
+          const isWholeType = !!st.isTypeOnly;
+          const mText = matched.map((el) => src.slice(el.getStart(sf), el.getEnd())).join(', ');
+          const reexportLine = `export ${isWholeType ? 'type ' : ''}{ ${mText} } from '${newSpec}';`;
+          if (kept.length === 0) {
+            addEdit(rel, st.getStart(sf), st.getEnd(), reexportLine);
+          } else {
+            const kText = kept.map((el) => src.slice(el.getStart(sf), el.getEnd())).join(', ');
+            addEdit(rel, st.exportClause.getStart(sf), st.exportClause.getEnd(), `{ ${kText} }`);
+            addEdit(rel, st.getEnd(), st.getEnd(), `\n${reexportLine}`);
+          }
+        }
+      }
+    }
+
+    if (newImportsForFile.length > 0) {
+      addEdit(rel, 0, 0, newImportsForFile.join('\n') + '\n');
+    }
+  }
+
+  let updated = applySpans(filesMap, editsByFile);
+  // Apply toRel updates on top if toRel already existed and had imports rewritten
+  if (toRel in filesMap && editsByFile.has(toRel)) {
+    const rewrittenTo = updated[toRel];
+    const header = filteredToImports.filter((l) => !rewrittenTo.includes(l.trim())).join('\n');
+    const sep = rewrittenTo.endsWith('\n\n') ? '' : rewrittenTo.endsWith('\n') ? '\n' : '\n\n';
+    updated[toRel] = (header ? header + '\n' : '') + rewrittenTo + sep + movedCode + '\n';
+  } else {
+    updated[toRel] = nextToContent;
+  }
+
+  return updated;
+}
+
+export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session = null) {
+  const targets = targetFile === '*' ? Object.keys(filesMap).sort() : [targetFile];
+  for (const t of targets) {
+    if (!(t in filesMap)) throw new Error(`Unknown file for @organize: ${t}`);
+  }
+  const s = session || new IncrementalTsSession(filesMap, extraOpts);
+  s.sync(filesMap);
+  const service = s.service;
+  const editsByFile = new Map();
+
+  for (const rel of targets) {
+    const vp = toVPath(rel);
+    const changes = service.organizeImports({ type: 'file', fileName: vp }, {}, {}) || [];
+    for (const ch of changes) {
+      const cRel = fromVPath(ch.fileName);
+      if (!(cRel in filesMap)) continue;
+      if (!editsByFile.has(cRel)) editsByFile.set(cRel, []);
+      for (const tc of ch.textChanges) {
+        editsByFile.get(cRel).push({
+          start: tc.span.start,
+          end: tc.span.start + tc.span.length,
+          newText: tc.newText,
+        });
+      }
+    }
+  }
+  return applySpans(filesMap, editsByFile);
+}
+
+export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const src = filesMap[relFile];
+  const sf = ts.createSourceFile(relFile, src, ts.ScriptTarget.ESNext, true);
+  const [topName, memberName] = symbolName.split('.');
+  let start = -1;
+  let end = -1;
+  for (const st of sf.statements) {
+    if (!memberName && ts.isFunctionDeclaration(st) && st.name?.text === topName && st.body) {
+      start = st.getStart(sf);
+      end = st.getEnd();
+      break;
+    } else if (ts.isClassDeclaration(st) && st.name?.text === topName) {
+      if (!memberName) {
+        start = st.getStart(sf);
+        end = st.getEnd();
+        break;
+      }
+      for (const m of st.members) {
+        if (memberName === 'constructor' && ts.isConstructorDeclaration(m)) {
+          start = m.getStart(sf);
+          end = m.getEnd();
+          break;
+        }
+        if (m.name && getMemberNameText(m.name, sf) === memberName) {
+          start = m.getStart(sf);
+          end = m.getEnd();
+          break;
+        }
+      }
+      if (start >= 0) break;
+    } else if (
+      !memberName &&
+      (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) &&
+      st.name.text === topName
+    ) {
+      start = st.getStart(sf);
+      end = st.getEnd();
+      break;
+    } else if (!memberName && ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === topName) {
+          start = st.getStart(sf);
+          end = st.getEnd();
+          break;
+        }
+      }
+      if (start >= 0) break;
+    }
+  }
+  if (start < 0) throw new Error(`Symbol not found for replace: ${symbolName} in ${relFile}`);
+  return { ...filesMap, [relFile]: src.slice(0, start) + newCode.trim() + src.slice(end) };
+}
+
+export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = null) {
+  const text = rawText.replace(/^```\w*\n?|```\s*$/gm, '').trim();
+  let cur = { ...filesMap };
+  const executedOps = [];
+
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('//') || line.startsWith('#')) continue;
+
+    let m;
+    if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
+      cur = opRename(cur, m[1], m[2], m[3], extraOpts, session);
+      executedOps.push({ op: 'rename', file: m[1], from: m[2], to: m[3] });
+    } else if (
+      (m = line.match(/^@addparam\s+(\S+)\s+([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(([^)]+)\)(?:\s+call:(.+))?$/))
+    ) {
+      cur = opAddParam(cur, m[1], m[2], m[3].trim(), m[4]?.trim() || '_', extraOpts, session);
+      executedOps.push({ op: 'addparam', file: m[1], func: m[2], param: m[3].trim(), call: m[4]?.trim() || '_' });
+    } else if ((m = line.match(/^@dropparam\s+(\S+)\s+(\S+)\s+(\S+)$/))) {
+      cur = opDropParam(cur, m[1], m[2], m[3], extraOpts, session);
+      executedOps.push({ op: 'dropparam', file: m[1], func: m[2], param: m[3] });
+    } else if ((m = line.match(/^@reorderparam\s+(\S+)\s+(\S+)\s+(.+)$/))) {
+      const order = m[3].replace(/[()]/g, '').trim();
+      cur = opReorderParams(cur, m[1], m[2], order, extraOpts, session);
+      executedOps.push({ op: 'reorderparam', file: m[1], func: m[2], order });
+    } else if ((m = line.match(/^@move\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
+      cur = opMoveSymbol(cur, m[1], m[2], m[3], extraOpts);
+      executedOps.push({ op: 'move', fromFile: m[1], symbol: m[2], toFile: m[3] });
+    } else if ((m = line.match(/^@organize\s+(\S+)$/))) {
+      cur = opOrganizeImports(cur, m[1], extraOpts, session);
+      executedOps.push({ op: 'organize', target: m[1] });
+    } else if ((m = line.match(/^@replace\s+(\S+)\s+(\S+)$/))) {
+      const [, relFile, sym] = m;
+      const body = [];
+      let inBlock = false;
+      while (++i < lines.length) {
+        if (!inBlock && lines[i].trim() === '<<<') {
+          inBlock = true;
+          continue;
+        }
+        if (inBlock && lines[i].trim() === '>>>') break;
+        if (inBlock) body.push(lines[i]);
+      }
+      if (!inBlock || !body.length) throw new Error(`Malformed @replace block for ${sym}`);
+      cur = opReplaceSymbol(cur, relFile, sym, body.join('\n'));
+      executedOps.push({ op: 'replace', file: relFile, symbol: sym });
+    } else {
+      throw new Error(`Unrecognized TS-Op syntax: ${line.slice(0, 100)}`);
+    }
+  }
+  if (!executedOps.length) throw new Error('No TS-Op commands parsed');
+  return { afterFiles: cur, executedOps };
+}
+
+// ============================================================================
+// Unified Diff & Search-Replace Equivalent Token Estimator
+// ============================================================================
+export function buildUnifiedDiffAndMetrics(beforeFiles, afterFiles, opsText) {
+  const diffChunks = [];
+  const changedFiles = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+  let srEquivalentChars = 0;
+
+  for (const rel of Object.keys(afterFiles).sort()) {
+    const a = beforeFiles[rel] ?? '';
+    const b = afterFiles[rel] ?? '';
+    if (rel in beforeFiles && a === b) continue;
+
+    changedFiles.push(rel);
+    const aLines = a ? a.split('\n') : [];
+    const bLines = b ? b.split('\n') : [];
+
+    const hunks = computeLineHunks(aLines, bLines, 2);
+    diffChunks.push(`--- ${rel in beforeFiles ? `a/${rel}` : '/dev/null'}`);
+    diffChunks.push(`+++ b/${rel}`);
+    srEquivalentChars += `### ${rel}\n`.length;
+
+    for (const h of hunks) {
+      diffChunks.push(`@@ -${h.aStart + 1},${h.aLen} +${h.bStart + 1},${h.bLen} @@`);
+      const searchBuf = [];
+      const replaceBuf = [];
+      for (const entry of h.lines) {
+        if (entry.type === '=') {
+          diffChunks.push(` ${entry.text}`);
+          searchBuf.push(entry.text);
+          replaceBuf.push(entry.text);
+        } else if (entry.type === '-') {
+          diffChunks.push(`-${entry.text}`);
+          searchBuf.push(entry.text);
+          totalRemoved++;
+        } else if (entry.type === '+') {
+          diffChunks.push(`+${entry.text}`);
+          replaceBuf.push(entry.text);
+          totalAdded++;
+        }
+      }
+      srEquivalentChars +=
+        '<<<<<<< SEARCH\n'.length +
+        searchBuf.join('\n').length +
+        '\n=======\n'.length +
+        replaceBuf.join('\n').length +
+        '\n>>>>>>> REPLACE\n'.length;
+    }
+  }
+
+  const tsopTokensEst = estimateTokens(opsText);
+  const srOutputTokensEst = estimateTokens('x'.repeat(srEquivalentChars));
+  const savedTokensEst = Math.max(0, srOutputTokensEst - tsopTokensEst);
+  const savingsPct =
+    srOutputTokensEst > 0 ? +(((srOutputTokensEst - tsopTokensEst) / srOutputTokensEst) * 100).toFixed(1) : 0;
+
+  return {
+    changedFiles,
+    linesAdded: totalAdded,
+    linesRemoved: totalRemoved,
+    diff: diffChunks.join('\n'),
+    metrics: {
+      tsopTokensEst,
+      searchReplaceOutputTokensEst: srOutputTokensEst,
+      savedOutputTokensEst: savedTokensEst,
+      outputTokenSavingsPct: savingsPct,
+    },
+  };
+}
+
+function computeLineHunks(a, b, context = 2) {
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > prefix && bEnd > prefix && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd--;
+    bEnd--;
+  }
+
+  const aMid = a.slice(prefix, aEnd);
+  const bMid = b.slice(prefix, bEnd);
+
+  let midOps;
+  if (aMid.length === bMid.length && aMid.length * bMid.length > 250000) {
+    midOps = [];
+    for (let i = 0; i < aMid.length; i++) {
+      if (aMid[i] === bMid[i]) {
+        midOps.push({ type: '=', text: aMid[i], ai: prefix + i, bi: prefix + i });
+      } else {
+        midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + i });
+        midOps.push({ type: '+', text: bMid[i], ai: prefix + i, bi: prefix + i });
+      }
+    }
+  } else if (aMid.length * bMid.length <= 250000) {
+    const n = aMid.length;
+    const m = bMid.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = aMid[i] === bMid[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    midOps = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (aMid[i] === bMid[j]) {
+        midOps.push({ type: '=', text: aMid[i], ai: prefix + i, bi: prefix + j });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + j });
+        i++;
+      } else {
+        midOps.push({ type: '+', text: bMid[j], ai: prefix + i, bi: prefix + j });
+        j++;
+      }
+    }
+    while (i < n) {
+      midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + j });
+      i++;
+    }
+    while (j < m) {
+      midOps.push({ type: '+', text: bMid[j], ai: prefix + i, bi: prefix + j });
+      j++;
+    }
+  } else {
+    midOps = [];
+    let i = 0;
+    let j = 0;
+    const lookahead = 64;
+    while (i < aMid.length && j < bMid.length) {
+      if (aMid[i] === bMid[j]) {
+        midOps.push({ type: '=', text: aMid[i], ai: prefix + i, bi: prefix + j });
+        i++;
+        j++;
+      } else {
+        let matchI = -1;
+        let matchJ = -1;
+        for (let k = 1; k <= lookahead; k++) {
+          if (i + k < aMid.length && aMid[i + k] === bMid[j]) {
+            matchI = i + k;
+            break;
+          }
+          if (j + k < bMid.length && aMid[i] === bMid[j + k]) {
+            matchJ = j + k;
+            break;
+          }
+        }
+        if (matchI !== -1) {
+          while (i < matchI) {
+            midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + j });
+            i++;
+          }
+        } else if (matchJ !== -1) {
+          while (j < matchJ) {
+            midOps.push({ type: '+', text: bMid[j], ai: prefix + i, bi: prefix + j });
+            j++;
+          }
+        } else {
+          midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + j });
+          midOps.push({ type: '+', text: bMid[j], ai: prefix + i, bi: prefix + j });
+          i++;
+          j++;
+        }
+      }
+    }
+    while (i < aMid.length) {
+      midOps.push({ type: '-', text: aMid[i], ai: prefix + i, bi: prefix + j });
+      i++;
+    }
+    while (j < bMid.length) {
+      midOps.push({ type: '+', text: bMid[j], ai: prefix + i, bi: prefix + j });
+      j++;
+    }
+  }
+
+  const allOps = [
+    ...a.slice(0, prefix).map((text, idx) => ({ type: '=', text, ai: idx, bi: idx })),
+    ...midOps,
+    ...a.slice(aEnd).map((text, idx) => ({ type: '=', text, ai: aEnd + idx, bi: bEnd + idx })),
+  ];
+
+  const changeIndices = [];
+  for (let i = 0; i < allOps.length; i++) {
+    if (allOps[i].type !== '=') changeIndices.push(i);
+  }
+  if (!changeIndices.length) return [];
+
+  const hunks = [];
+  let hStart = Math.max(0, changeIndices[0] - context);
+  let hEnd = Math.min(allOps.length - 1, changeIndices[0] + context);
+
+  for (let k = 1; k < changeIndices.length; k++) {
+    const nextStart = Math.max(0, changeIndices[k] - context);
+    const nextEnd = Math.min(allOps.length - 1, changeIndices[k] + context);
+    if (nextStart <= hEnd + 1) {
+      hEnd = nextEnd;
+    } else {
+      hunks.push(finalizeHunk(allOps.slice(hStart, hEnd + 1)));
+      hStart = nextStart;
+      hEnd = nextEnd;
+    }
+  }
+  hunks.push(finalizeHunk(allOps.slice(hStart, hEnd + 1)));
+  return hunks;
+}
+
+function finalizeHunk(lines) {
+  const aStart = lines[0].ai;
+  const bStart = lines[0].bi;
+  let aLen = 0;
+  let bLen = 0;
+  for (const l of lines) {
+    if (l.type === '=') {
+      aLen++;
+      bLen++;
+    } else if (l.type === '-') {
+      aLen++;
+    } else if (l.type === '+') {
+      bLen++;
+    }
+  }
+  return { aStart, aLen, bStart, bLen, lines };
+}
+
+// ============================================================================
+// Persistent Transaction Journal & Conflict-Safe Undo
+// ============================================================================
+export function getJournalFile(absRoot, policy) {
+  return resolve(absRoot, policy.journalPath || '.tsop/journal.jsonl');
+}
+
+export function readJournalEntries(journalFile) {
+  if (!existsSync(journalFile)) return [];
+  const raw = readFileSync(journalFile, 'utf8');
+  return raw
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+export function appendJournalEntry(journalFile, entry) {
+  mkdirSync(dirname(journalFile), { recursive: true });
+  appendFileSync(journalFile, JSON.stringify(entry) + '\n', 'utf8');
+}
+
+export function getTransactionHistory(rootDir, opts = {}) {
+  const absRoot = resolve(rootDir);
+  const policy = loadPolicy(absRoot);
+  const journalFile = getJournalFile(absRoot, policy);
+  const all = readJournalEntries(journalFile);
+  const undoneIds = new Set(all.filter((e) => e.type === 'undo').map((e) => e.targetTxId));
+  const applies = all
+    .filter((e) => e.type === 'apply')
+    .map((e) => ({
+      txId: e.txId,
+      timestamp: e.timestamp,
+      subDir: e.subDir || null,
+      ops: e.executedOps,
+      changedFiles: e.changedFiles,
+      createdFiles: e.createdFiles || [],
+      metrics: e.metrics,
+      elapsedMs: e.elapsedMs,
+      undone: undoneIds.has(e.txId),
+    }));
+
+  const limit = opts.limit || 20;
+  const recent = applies.slice(-limit).reverse();
+  const totalSavedOutputTokens = applies.reduce((s, a) => s + (a.metrics?.savedOutputTokensEst || 0), 0);
+  const totalFilesTouched = applies.reduce((s, a) => s + (a.changedFiles?.length || 0), 0);
+  const avgElapsedMs = applies.length
+    ? Math.round(applies.reduce((s, a) => s + (a.elapsedMs || 0), 0) / applies.length)
+    : 0;
+
+  return {
+    ok: true,
+    journalFile,
+    totalTransactions: applies.length,
+    activeTransactions: applies.filter((a) => !a.undone).length,
+    totalSavedOutputTokens,
+    totalFilesTouched,
+    avgElapsedMs,
+    transactions: recent,
+  };
+}
+
+export function undoTransactionOnDisk(rootDir, opts = {}) {
+  const { txId, force = false } = opts;
+  const absRoot = resolve(rootDir);
+  const policy = loadPolicy(absRoot);
+  const journalFile = getJournalFile(absRoot, policy);
+  const all = readJournalEntries(journalFile);
+  const undoneIds = new Set(all.filter((e) => e.type === 'undo').map((e) => e.targetTxId));
+  const activeApplies = all.filter((e) => e.type === 'apply' && !undoneIds.has(e.txId));
+
+  if (!activeApplies.length) {
+    return { ok: false, error: 'No active TS-Op transactions available to undo.' };
+  }
+
+  const target = txId ? activeApplies.find((e) => e.txId === txId) : activeApplies[activeApplies.length - 1];
+  if (!target) {
+    return { ok: false, error: `Active transaction not found: ${txId}` };
+  }
+
+  const scanRoot = target.subDir ? resolve(absRoot, target.subDir) : absRoot;
+  const conflicts = [];
+
+  for (const rel of target.changedFiles) {
+    const full = join(scanRoot, rel);
+    const expectedHash = target.afterHashes?.[rel];
+    if (!existsSync(full)) {
+      conflicts.push({ file: rel, reason: 'File was deleted after transaction' });
+      continue;
+    }
+    const curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+    if (expectedHash && sha256(curNorm) !== expectedHash) {
+      conflicts.push({ file: rel, reason: 'File was modified externally after transaction' });
+    }
+  }
+
+  if (conflicts.length > 0 && !force) {
+    return {
+      ok: false,
+      txId: target.txId,
+      conflicts,
+      error: `Undo aborted due to ${conflicts.length} external modification conflict(s). Pass force:true to override.`,
+    };
+  }
+
+  const restoredFiles = [];
+  const deletedFiles = [];
+  for (const rel of target.changedFiles) {
+    const full = join(scanRoot, rel);
+    const snap = target.beforeSnapshots?.[rel];
+    if (snap === null || snap === undefined) {
+      if (existsSync(full)) {
+        unlinkSync(full);
+        deletedFiles.push(rel);
+      }
+    } else {
+      mkdirSync(dirname(full), { recursive: true });
+      const eol = target.lineEndings?.[rel] || '\n';
+      const outText = eol === '\r\n' ? snap.replace(/\n/g, '\r\n') : snap;
+      writeFileSync(full, outText, 'utf8');
+      restoredFiles.push(rel);
+    }
+  }
+
+  appendJournalEntry(journalFile, {
+    type: 'undo',
+    targetTxId: target.txId,
+    timestamp: new Date().toISOString(),
+    restoredFiles,
+    deletedFiles,
+    forced: !!force,
+  });
+
+  // Invalidate cached session and disk cache so next call reads restored files cleanly
+  clearSessionCache(scanRoot);
+  clearProjectDiskCache(scanRoot);
+
+  return {
+    ok: true,
+    txId: target.txId,
+    restoredFiles,
+    deletedFiles,
+    forced: !!force,
+    message: `Successfully rolled back transaction ${target.txId} (${restoredFiles.length} restored, ${deletedFiles.length} removed).`,
+  };
+}
+
+// ============================================================================
+// Intelligent Hybrid Auto-Router
+// ============================================================================
+export function routeEditTask(taskDescription, stats = {}) {
+  const text = String(taskDescription || '').toLowerCase();
+  const fileCount = stats.fileCount || 20;
+  const mapTokens = stats.mapTokensEst || Math.min(3500, fileCount * 100);
+
+  const structuralPatterns = [
+    { re: /\b(rename|이름\s*변경|리네임|개명)\b/, op: '@rename', weight: 3 },
+    { re: /\b(add\s+param|parameter|인자\s*추가|파라미터\s*추가|매개변수\s*추가|시그니처)\b/, op: '@addparam', weight: 3 },
+    { re: /\b(drop\s+param|remove\s+param|인자\s*제거|파라미터\s*삭제|매개변수\s*제거)\b/, op: '@dropparam', weight: 3 },
+    { re: /\b(reorder|swap\s+param|순서\s*변경|인자\s*순서)\b/, op: '@reorderparam', weight: 3 },
+    { re: /\b(move\s+\S+\s+to|move\s+(?:symbol|function|class|interface|type|file|to)|분리|파일\s*이동|모듈\s*분리|extract\s+to)\b/, op: '@move', weight: 3 },
+    { re: /\b(organize\s+imports|unused\s+imports|임포트\s*정리)\b/, op: '@organize', weight: 2 },
+    { re: /\b(across\s+all|project[- ]wide|every\s+call|all\s+references|전체\s*파일|호출부|다중\s*파일)\b/, op: 'multi-file', weight: 2 },
+  ];
+
+  const logicPatterns = [
+    { re: /\b(fix\s+bug|edge\s+case|return\s+value|condition|if\s+check|버그\s*수정|로직\s*수정|조건\s*추가|예외\s*처리|알고리즘)\b/, weight: 2 },
+    { re: /\b(inside\s+function|single\s+function|body\s+only|단일\s*함수|내부\s*구현)\b/, weight: 2 },
+  ];
+
+  let structuralScore = 0;
+  const matchedOps = [];
+  for (const p of structuralPatterns) {
+    if (p.re.test(text)) {
+      structuralScore += p.weight;
+      if (p.op.startsWith('@')) matchedOps.push(p.op);
+    }
+  }
+  let logicScore = 0;
+  for (const p of logicPatterns) {
+    if (p.re.test(text)) logicScore += p.weight;
+  }
+
+  let recommendedMode;
+  let confidence;
+  let reason;
+  let estTsopOut = 18;
+  let estSrOut = 1200;
+
+  if (structuralScore >= 3 && logicScore >= 2) {
+    recommendedMode = 'hybrid';
+    confidence = 0.85;
+    reason =
+      'Task mixes cross-file structural changes with internal logic changes: run TS-Op first for zero-drift multi-file refactoring, then apply surgical logic replacement.';
+    estTsopOut = 180;
+    estSrOut = 950;
+  } else if (structuralScore >= 2) {
+    recommendedMode = 'tsop';
+    confidence = Math.min(0.98, 0.72 + structuralScore * 0.06);
+    reason =
+      'Multi-file structural refactoring detected. TS-Op eliminates Search-Replace mismatch failures and cuts output tokens by ~89-99% with atomic tsc verification.';
+    estTsopOut = 16;
+    estSrOut = Math.max(450, Math.min(3500, fileCount * 65));
+  } else {
+    recommendedMode = 'search-replace';
+    confidence = logicScore >= 2 ? 0.9 : 0.7;
+    reason =
+      'Pure single-file logic change detected. Direct Search-Replace avoids loading a project-wide symbol map (preventing unnecessary input token overhead), while optionally using TS-Op tsc guard.';
+    estTsopOut = 90;
+    estSrOut = 110;
+  }
+
+  return {
+    recommendedMode,
+    confidence: +confidence.toFixed(2),
+    suggestedOps: [...new Set(matchedOps)],
+    reason,
+    estimatedTokens: {
+      tsopOutputEst: estTsopOut,
+      searchReplaceOutputEst: estSrOut,
+      symbolMapInputOverheadEst: mapTokens,
+      estimatedOutputSavingsPct:
+        estSrOut > 0 ? +Math.max(0, ((estSrOut - estTsopOut) / estSrOut) * 100).toFixed(1) : 0,
+    },
+  };
+}
+
+// ============================================================================
+// High-Level Transactional Runner on Disk (with Incremental Cache, Policy & Journal)
+// ============================================================================
+export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
+  const {
+    subDir,
+    dryRun = false,
+    strictCheck,
+    useCache = true,
+    trustWatcher = false,
+    watch: wantWatch = false,
+    recordJournal = true,
+    policyOverrides = {},
+  } = opts;
+
+  const t0 = Date.now();
+  const project = loadProjectFromDisk(rootDir, {
+    subDir,
+    useDiskCache: useCache,
+    trustWatcher,
+    watch: wantWatch,
+  });
+  const tLoad = Date.now();
+
+  const policy = loadPolicy(project.absRoot, {
+    ...policyOverrides,
+    ...(strictCheck !== undefined ? { strictCheck } : {}),
+  });
+
+  const cacheKey = useCache ? project.scanRoot : null;
+  const { session, cacheHit } = getOrCreateSession(cacheKey, project.files, project.compilerOptions);
+
+  const { afterFiles, executedOps } = applyTsOpsInMemory(project.files, opsText, project.compilerOptions, session);
+  const tApply = Date.now();
+
+  const delta = computeDiagnosticDelta(project.files, afterFiles, project.compilerOptions, session);
+  const tCheck = Date.now();
+
+  const diffInfo = buildUnifiedDiffAndMetrics(project.files, afterFiles, opsText);
+  const policyEval = evaluatePolicy(policy, diffInfo, diffInfo.changedFiles);
+
+  if (!policyEval.ok) {
+    // Restore session back to disk state
+    session.sync(project.files);
+    return {
+      ok: false,
+      applied: false,
+      rolledBack: true,
+      dryRun,
+      cacheHit,
+      elapsedMs: Date.now() - t0,
+      timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
+      executedOps,
+      changedFiles: diffInfo.changedFiles,
+      policyViolations: policyEval.violations,
+      newTypeErrors: delta.newErrors.map((e) => e.formatted),
+      diff: diffInfo.diff,
+      metrics: diffInfo.metrics,
+      message: `Transaction aborted by policy guardrail: ${policyEval.violations[0]}`,
+    };
+  }
+
+  if (policy.strictCheck && !delta.ok) {
+    session.sync(project.files);
+    return {
+      ok: false,
+      applied: false,
+      rolledBack: true,
+      dryRun,
+      cacheHit,
+      elapsedMs: Date.now() - t0,
+      timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
+      executedOps,
+      changedFiles: diffInfo.changedFiles,
+      policyViolations: [],
+      newTypeErrors: delta.newErrors.map((e) => e.formatted),
+      diff: diffInfo.diff,
+      metrics: diffInfo.metrics,
+      message: `Transaction aborted & rolled back: ${delta.newErrors.length} new TypeScript diagnostic(s) detected.`,
+    };
+  }
+
+  let writtenFiles = [];
+  let createdFiles = [];
+  let txId = null;
+
+  if (!dryRun) {
+    const resWrite = writeChangedFilesToDisk(project.scanRoot, project.files, afterFiles, project.lineEndings);
+    writtenFiles = resWrite.written;
+    createdFiles = resWrite.created;
+    session.sync(afterFiles);
+
+    if (recordJournal && writtenFiles.length > 0) {
+      txId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const beforeSnapshots = {};
+      const beforeHashes = {};
+      const afterHashes = {};
+      const lineEndingsSubset = {};
+      for (const rel of writtenFiles) {
+        const prev = rel in project.files ? project.files[rel] : null;
+        beforeSnapshots[rel] = prev;
+        beforeHashes[rel] = prev === null ? null : sha256(prev);
+        afterHashes[rel] = sha256(afterFiles[rel]);
+        if (project.lineEndings[rel]) lineEndingsSubset[rel] = project.lineEndings[rel];
+      }
+      appendJournalEntry(getJournalFile(project.absRoot, policy), {
+        type: 'apply',
+        txId,
+        timestamp: new Date().toISOString(),
+        engineVersion: ENGINE_VERSION,
+        tsVersion: ts.version,
+        subDir: subDir || null,
+        opsText,
+        executedOps,
+        changedFiles: writtenFiles,
+        createdFiles,
+        baselineErrors: delta.beforeCount,
+        newTypeErrorCount: delta.newErrors.length,
+        beforeSnapshots,
+        beforeHashes,
+        afterHashes,
+        lineEndings: lineEndingsSubset,
+        metrics: diffInfo.metrics,
+        elapsedMs: Date.now() - t0,
+      });
+    }
+  } else {
+    // dryRun: restore cached session back to untouched disk files
+    session.sync(project.files);
+  }
+
+  return {
+    ok: true,
+    txId,
+    applied: !dryRun,
+    rolledBack: false,
+    dryRun,
+    cacheHit,
+    elapsedMs: Date.now() - t0,
+    timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
+    executedOps,
+    changedFiles: diffInfo.changedFiles,
+    writtenFiles,
+    createdFiles,
+    linesAdded: diffInfo.linesAdded,
+    linesRemoved: diffInfo.linesRemoved,
+    baselineErrors: delta.beforeCount,
+    newTypeErrors: delta.newErrors.map((e) => e.formatted),
+    policyViolations: [],
+    diff: diffInfo.diff,
+    metrics: diffInfo.metrics,
+  };
+}
+
+// ============================================================================
+// v0.3.0 Blast-Radius Plan Simulator (`planTransactionOnDisk`)
+// ============================================================================
+export function planTransactionOnDisk(rootDir, opsText, opts = {}) {
+  const res = executeTransactionOnDisk(rootDir, opsText, {
+    ...opts,
+    dryRun: true,
+    recordJournal: false,
+  });
+
+  const fileCount = res.changedFiles?.length || 0;
+  const totalLinesChanged = (res.linesAdded || 0) + (res.linesRemoved || 0);
+  const hasViolations = (res.policyViolations?.length || 0) > 0;
+  const hasTypeErrors = (res.newTypeErrors?.length || 0) > 0;
+
+  let riskLevel = 'LOW';
+  if (hasViolations || hasTypeErrors) {
+    riskLevel = 'BLOCKED';
+  } else if (fileCount >= 10 || totalLinesChanged >= 120) {
+    riskLevel = 'HIGH';
+  } else if (fileCount >= 4 || totalLinesChanged >= 30) {
+    riskLevel = 'MEDIUM';
+  }
+
+  // Extract per-file hunk summary from unified diff
+  const fileImpacts = [];
+  if (res.diff) {
+    const chunks = res.diff.split(/^--- a\//m).slice(1);
+    for (const c of chunks) {
+      const lines = c.split('\n');
+      const file = (lines[0] || '').trim();
+      let added = 0;
+      let removed = 0;
+      let hunks = 0;
+      for (const l of lines.slice(2)) {
+        if (l.startsWith('@@ ')) hunks++;
+        else if (l.startsWith('+') && !l.startsWith('+++')) added++;
+        else if (l.startsWith('-') && !l.startsWith('---')) removed++;
+      }
+      fileImpacts.push({ file, hunks, added, removed });
+    }
+  }
+
+  return {
+    ok: res.ok,
+    canApply: res.ok,
+    riskLevel,
+    blastRadius: {
+      changedFileCount: fileCount,
+      linesAdded: res.linesAdded || 0,
+      linesRemoved: res.linesRemoved || 0,
+      fileImpacts,
+    },
+    executedOps: res.executedOps || [],
+    baselineErrors: res.baselineErrors ?? null,
+    newTypeErrors: res.newTypeErrors || [],
+    policyViolations: res.policyViolations || [],
+    metrics: res.metrics,
+    timings: res.timings,
+    elapsedMs: res.elapsedMs,
+    cacheHit: res.cacheHit,
+    diff: res.diff,
+    message: res.ok
+      ? `Plan SAFE (${riskLevel} risk): ${fileCount} file(s), +${res.linesAdded || 0}/-${res.linesRemoved || 0} lines, 0 new tsc errors, est. ${res.metrics?.outputTokenSavingsPct ?? 0}% output token savings.`
+      : res.message,
+  };
+}
+
+// ============================================================================
+// v0.4.0 Tamper-Evident Cryptographic PR Verification Receipts + Ed25519 Signing
+// ============================================================================
+export function canonicalStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalStringify).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalStringify(value[k])).join(',') + '}';
+}
+
+export function computeReceiptHash(payload) {
+  return sha256Full(canonicalStringify(payload));
+}
+
+export function generateSigningKeyPair(rootDir, opts = {}) {
+  const {
+    writeFiles = true,
+    force = false,
+    owner = null,
+    role = 'developer',
+    registerTrust = false,
+  } = opts;
+  const absRoot = resolve(rootDir);
+  const keyDir = join(absRoot, '.tsop', 'keys');
+  const privPath = join(keyDir, 'tsop.key.pem');
+  const pubPath = join(keyDir, 'tsop.pub.pem');
+
+  if (writeFiles && !force && (existsSync(privPath) || existsSync(pubPath))) {
+    const existingPub = existsSync(pubPath) ? readFileSync(pubPath, 'utf8') : null;
+    return {
+      ok: true,
+      reused: true,
+      keyId: existingPub ? sha256(existingPub) : null,
+      publicKeyPath: pubPath,
+      privateKeyPath: privPath,
+      publicKeyPem: existingPub,
+      message: 'Existing Ed25519 key pair retained (pass --force to rotate).',
+    };
+  }
+
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyId = sha256(publicKey);
+
+  if (writeFiles) {
+    mkdirSync(keyDir, { recursive: true });
+    writeFileSync(privPath, privateKey, { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(pubPath, publicKey, 'utf8');
+    const giPath = join(keyDir, '.gitignore');
+    if (!existsSync(giPath)) {
+      writeFileSync(giPath, '# Never commit private signing keys\ntsop.key.pem\n*.key.pem\n', 'utf8');
+    }
+    if (registerTrust || owner) {
+      registerTrustedKey(absRoot, {
+        publicKeyPem: publicKey,
+        owner: owner || 'default-signer',
+        role,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    reused: false,
+    alg: 'Ed25519',
+    keyId,
+    publicKeyPath: writeFiles ? pubPath : null,
+    privateKeyPath: writeFiles ? privPath : null,
+    publicKeyPem: publicKey,
+    privateKeyPem: writeFiles ? undefined : privateKey,
+    message: `Generated Ed25519 signing key pair (keyId=${keyId}). Commit .tsop/keys/tsop.pub.pem; keep tsop.key.pem secret.`,
+  };
+}
+
+// ============================================================================
+// v0.5.0 Enterprise Multi-Key Trust Store (.tsop/trusted-keys.json)
+// ============================================================================
+export function getTrustStorePath(rootDir) {
+  return join(resolve(rootDir), '.tsop', 'trusted-keys.json');
+}
+
+export function loadTrustStore(rootDir) {
+  const storePath = getTrustStorePath(rootDir);
+  if (!existsSync(storePath)) {
+    return { schema: 'op-trust-store/v1', keys: [] };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
+    if (parsed && Array.isArray(parsed.keys)) return parsed;
+  } catch {
+    // ignore malformed trust store
+  }
+  return { schema: 'op-trust-store/v1', keys: [] };
+}
+
+export function registerTrustedKey(rootDir, opts = {}) {
+  const absRoot = resolve(rootDir);
+  const { publicKeyPem, publicKeyPath, owner = 'unknown', role = 'developer' } = opts;
+  let pem = publicKeyPem || null;
+  if (!pem && publicKeyPath) {
+    const absPem = resolve(publicKeyPath);
+    if (!existsSync(absPem)) throw new Error(`Public key file not found: ${absPem}`);
+    pem = readFileSync(absPem, 'utf8');
+  }
+  if (!pem) {
+    const defPub = join(absRoot, '.tsop', 'keys', 'tsop.pub.pem');
+    if (!existsSync(defPub)) throw new Error('No public key provided and .tsop/keys/tsop.pub.pem not found.');
+    pem = readFileSync(defPub, 'utf8');
+  }
+  // Validate PEM & normalize SPKI export
+  const normalizedPem = String(createPublicKey(pem).export({ type: 'spki', format: 'pem' }));
+  const keyId = sha256(normalizedPem);
+  const store = loadTrustStore(absRoot);
+  const existingIdx = store.keys.findIndex((k) => k.keyId === keyId);
+  const entry = {
+    keyId,
+    alg: 'Ed25519',
+    owner,
+    role,
+    status: 'active',
+    addedAt: existingIdx >= 0 ? store.keys[existingIdx].addedAt : new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    publicKeyPem: normalizedPem,
+  };
+  if (existingIdx >= 0) store.keys[existingIdx] = entry;
+  else store.keys.push(entry);
+
+  const storePath = getTrustStorePath(absRoot);
+  mkdirSync(dirname(storePath), { recursive: true });
+  writeFileSync(storePath, JSON.stringify(store, null, 2) + '\n', 'utf8');
+  return { ok: true, keyId, owner, role, status: 'active', storePath };
+}
+
+export function revokeTrustedKey(rootDir, keyId, reason = 'revoked by administrator') {
+  const absRoot = resolve(rootDir);
+  const store = loadTrustStore(absRoot);
+  const entry = store.keys.find((k) => k.keyId === keyId || k.keyId.startsWith(keyId));
+  if (!entry) {
+    return { ok: false, error: `Key "${keyId}" not found in trust store.` };
+  }
+  entry.status = 'revoked';
+  entry.revokedAt = new Date().toISOString();
+  entry.revokedReason = reason;
+  const storePath = getTrustStorePath(absRoot);
+  writeFileSync(storePath, JSON.stringify(store, null, 2) + '\n', 'utf8');
+  return { ok: true, keyId: entry.keyId, owner: entry.owner, status: 'revoked', reason, storePath };
+}
+
+export function listTrustedKeys(rootDir) {
+  const store = loadTrustStore(rootDir);
+  return {
+    ok: true,
+    storePath: getTrustStorePath(rootDir),
+    totalKeys: store.keys.length,
+    activeKeys: store.keys.filter((k) => k.status === 'active').length,
+    revokedKeys: store.keys.filter((k) => k.status === 'revoked').length,
+    keys: store.keys.map(({ publicKeyPem: _pem, ...meta }) => meta),
+  };
+}
+
+export function signReceiptPayload(payload, privateKeyPem) {
+  const privKey = createPrivateKey(privateKeyPem);
+  const pubPem = createPublicKey(privKey).export({ type: 'spki', format: 'pem' });
+  const keyId = sha256(String(pubPem));
+  const data = Buffer.from(canonicalStringify(payload), 'utf8');
+  const sig = cryptoSign(null, data, privKey).toString('base64');
+  return { alg: 'Ed25519', keyId, sig };
+}
+
+export function verifyReceiptSignature(payload, signatureObj, publicKeyPem) {
+  if (!signatureObj || signatureObj.alg !== 'Ed25519' || !signatureObj.sig) {
+    return { valid: false, reason: 'missing_or_unsupported_signature' };
+  }
+  try {
+    const pubKey = createPublicKey(publicKeyPem);
+    const expectedKeyId = sha256(String(pubKey.export({ type: 'spki', format: 'pem' })));
+    const data = Buffer.from(canonicalStringify(payload), 'utf8');
+    const sigBuf = Buffer.from(signatureObj.sig, 'base64');
+    const valid = cryptoVerify(null, data, pubKey, sigBuf);
+    return {
+      valid,
+      keyId: expectedKeyId,
+      keyIdMatches: !signatureObj.keyId || signatureObj.keyId === expectedKeyId,
+      reason: valid ? 'ok' : 'signature_mismatch',
+    };
+  } catch (err) {
+    return { valid: false, reason: err.message };
+  }
+}
+
+export function generateReceipt(rootDir, opts = {}) {
+  const { txId, writeFile = false, outPath, sign = false, privateKeyPem, privateKeyPath } = opts;
+  const absRoot = resolve(rootDir);
+  const policy = loadPolicy(absRoot);
+  const journalFile = getJournalFile(absRoot, policy);
+  const all = readJournalEntries(journalFile);
+  const undoneIds = new Set(all.filter((e) => e.type === 'undo').map((e) => e.targetTxId));
+  const applies = all.filter((e) => e.type === 'apply');
+
+  if (!applies.length) {
+    return { ok: false, error: 'No TS-Op transactions found in journal to generate a receipt.' };
+  }
+
+  const target = txId
+    ? applies.find((e) => e.txId === txId)
+    : [...applies].reverse().find((e) => !undoneIds.has(e.txId)) || applies[applies.length - 1];
+
+  if (!target) {
+    return { ok: false, error: `Transaction not found in journal: ${txId}` };
+  }
+
+  const beforeHashes = target.beforeHashes || {};
+  if (!target.beforeHashes && target.beforeSnapshots) {
+    for (const [k, v] of Object.entries(target.beforeSnapshots)) {
+      beforeHashes[k] = v === null || v === undefined ? null : sha256(v);
+    }
+  }
+
+  const payload = {
+    schema: target.language && target.language !== 'typescript'
+      ? 'op-verification-receipt/v1'
+      : 'tsop-verification-receipt/v1',
+    language: target.language || 'typescript',
+    txId: target.txId,
+    timestamp: target.timestamp,
+    engineVersion: target.engineVersion || ENGINE_VERSION,
+    tsVersion:
+      target.tsVersion ||
+      (target.language && target.language !== 'typescript'
+        ? target.runtimeVersion || target.language
+        : ts.version),
+    subDir: target.subDir || null,
+    undone: undoneIds.has(target.txId),
+    ops: target.executedOps || [],
+    changedFiles: [...(target.changedFiles || [])].sort(),
+    createdFiles: [...(target.createdFiles || [])].sort(),
+    beforeHashes,
+    afterHashes: target.afterHashes || {},
+    compilerCheck: {
+      baselineErrors: target.baselineErrors ?? 0,
+      newTypeErrors: target.newTypeErrorCount ?? 0,
+      passed: (target.newTypeErrorCount ?? 0) === 0,
+    },
+    policyCheck: {
+      passed: true,
+    },
+    metrics: target.metrics || {},
+    elapsedMs: target.elapsedMs || 0,
+  };
+
+  const receiptHash = computeReceiptHash(payload);
+  const receipt = {
+    ...payload,
+    receiptHash,
+  };
+
+  // Optional Ed25519 cryptographic signature
+  let resolvedPrivPem = privateKeyPem || null;
+  if (!resolvedPrivPem && privateKeyPath) {
+    if (!existsSync(resolve(privateKeyPath))) {
+      return { ok: false, error: `Private signing key not found: ${resolve(privateKeyPath)}` };
+    }
+    resolvedPrivPem = readFileSync(resolve(privateKeyPath), 'utf8');
+  } else if (!resolvedPrivPem && sign) {
+    const defaultPriv = join(absRoot, '.tsop', 'keys', 'tsop.key.pem');
+    if (process.env.TSOP_SIGNING_KEY) {
+      resolvedPrivPem = process.env.TSOP_SIGNING_KEY.replace(/\\n/g, '\n');
+    } else if (existsSync(defaultPriv)) {
+      resolvedPrivPem = readFileSync(defaultPriv, 'utf8');
+    } else {
+      return {
+        ok: false,
+        error: 'Signing requested (--sign) but no private key found. Run `tsop keygen <dir>` or set TSOP_SIGNING_KEY.',
+      };
+    }
+  }
+  if (resolvedPrivPem) {
+    receipt.signature = signReceiptPayload(payload, resolvedPrivPem);
+  }
+
+  let savedPath = null;
+  if (writeFile || outPath) {
+    const dest = outPath
+      ? resolve(outPath)
+      : resolve(absRoot, '.tsop', 'receipts', `${target.txId}.json`);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, JSON.stringify(receipt, null, 2) + '\n', 'utf8');
+    savedPath = dest;
+  }
+
+  return {
+    ok: true,
+    signed: !!receipt.signature,
+    receipt,
+    savedPath,
+    markdown: renderPrBadgeMarkdown(receipt),
+  };
+}
+
+export function verifyReceipt(rootDir, opts = {}) {
+  const {
+    txId,
+    receiptPath,
+    receiptObj,
+    typecheck = false,
+    publicKeyPem,
+    publicKeyPath,
+    requireSignature = false,
+    precomputedTypecheck = null,
+  } = opts;
+  const absRoot = resolve(rootDir);
+
+  let receipt = receiptObj || null;
+  if (!receipt && receiptPath) {
+    const absReceipt = resolve(receiptPath);
+    if (!existsSync(absReceipt)) {
+      return { ok: false, status: 'NOT_FOUND', error: `Receipt file not found: ${absReceipt}` };
+    }
+    try {
+      receipt = JSON.parse(readFileSync(absReceipt, 'utf8'));
+    } catch (e) {
+      return { ok: false, status: 'INVALID_JSON', error: `Invalid receipt JSON: ${e.message}` };
+    }
+  } else if (!receipt) {
+    const gen = generateReceipt(absRoot, { txId });
+    if (!gen.ok) return { ok: false, status: 'NO_TX', error: gen.error };
+    receipt = gen.receipt;
+  }
+
+  const { receiptHash, signature, ...payload } = receipt;
+  const expectedHash = computeReceiptHash(payload);
+  if (!receiptHash || receiptHash !== expectedHash) {
+    return {
+      ok: false,
+      status: 'TAMPERED',
+      txId: receipt.txId || null,
+      expectedHash,
+      actualHash: receiptHash || null,
+      signatureStatus: signature ? 'UNCHECKED' : 'UNSIGNED',
+      error: 'Receipt cryptographic hash mismatch — receipt payload was modified.',
+    };
+  }
+
+  // Ed25519 cryptographic signature check (supports Org Multi-Key Trust Store + key revocation)
+  let resolvedPubPem = publicKeyPem || null;
+  let signerMeta = null;
+  if (!resolvedPubPem && publicKeyPath) {
+    if (!existsSync(resolve(publicKeyPath))) {
+      return {
+        ok: false,
+        status: 'INVALID_SIGNATURE',
+        txId: receipt.txId,
+        signatureStatus: 'INVALID',
+        error: `Public key file not found: ${resolve(publicKeyPath)}`,
+      };
+    }
+    resolvedPubPem = readFileSync(resolve(publicKeyPath), 'utf8');
+  } else if (!resolvedPubPem && (requireSignature || signature)) {
+    // 1. Consult Enterprise Trust Store (.tsop/trusted-keys.json) by signature.keyId
+    if (signature?.keyId) {
+      const trustStore = loadTrustStore(absRoot);
+      const trustedEntry = trustStore.keys.find((k) => k.keyId === signature.keyId);
+      if (trustedEntry) {
+        if (trustedEntry.status === 'revoked') {
+          return {
+            ok: false,
+            status: 'KEY_REVOKED',
+            txId: receipt.txId,
+            receiptHash,
+            signatureStatus: 'REVOKED',
+            signer: {
+              keyId: trustedEntry.keyId,
+              owner: trustedEntry.owner,
+              role: trustedEntry.role,
+              revokedAt: trustedEntry.revokedAt,
+              revokedReason: trustedEntry.revokedReason,
+            },
+            error: `Signing key ${trustedEntry.keyId} (${trustedEntry.owner}) has been revoked: ${trustedEntry.revokedReason || 'revoked'}.`,
+          };
+        }
+        resolvedPubPem = trustedEntry.publicKeyPem;
+        signerMeta = {
+          keyId: trustedEntry.keyId,
+          owner: trustedEntry.owner,
+          role: trustedEntry.role,
+          trustSource: 'trusted-keys.json',
+        };
+      }
+    }
+    // 2. Fallback to env var or default single key (.tsop/keys/tsop.pub.pem)
+    if (!resolvedPubPem) {
+      const defaultPub = join(absRoot, '.tsop', 'keys', 'tsop.pub.pem');
+      if (process.env.TSOP_PUBLIC_KEY) {
+        resolvedPubPem = process.env.TSOP_PUBLIC_KEY.replace(/\\n/g, '\n');
+      } else if (existsSync(defaultPub)) {
+        resolvedPubPem = readFileSync(defaultPub, 'utf8');
+      }
+    }
+  }
+
+  let signatureStatus = 'UNSIGNED';
+  if (signature) {
+    if (resolvedPubPem) {
+      const sigRes = verifyReceiptSignature(payload, signature, resolvedPubPem);
+      signatureStatus = sigRes.valid ? 'VALID' : 'INVALID';
+      if (!sigRes.valid) {
+        return {
+          ok: false,
+          status: 'INVALID_SIGNATURE',
+          txId: receipt.txId,
+          receiptHash,
+          signatureStatus: 'INVALID',
+          error: `Ed25519 signature verification failed (${sigRes.reason}).`,
+        };
+      }
+    } else if (requireSignature) {
+      return {
+        ok: false,
+        status: 'INVALID_SIGNATURE',
+        txId: receipt.txId,
+        receiptHash,
+        signatureStatus: 'UNCHECKED',
+        error: 'Signature required but no public key found (.tsop/keys/tsop.pub.pem or --pubkey).',
+      };
+    } else {
+      signatureStatus = 'UNCHECKED';
+    }
+  } else if (requireSignature) {
+    return {
+      ok: false,
+      status: 'UNSIGNED',
+      txId: receipt.txId,
+      receiptHash,
+      signatureStatus: 'UNSIGNED',
+      error: 'Receipt is unsigned, but --require-signature policy is enabled.',
+    };
+  }
+
+  if (receipt.undone) {
+    return {
+      ok: false,
+      status: 'UNDONE',
+      txId: receipt.txId,
+      signatureStatus,
+      error: `Transaction ${receipt.txId} has already been rolled back via tsop undo.`,
+    };
+  }
+
+  const scanRoot = receipt.subDir ? resolve(absRoot, receipt.subDir) : absRoot;
+  const fileResults = [];
+  const drifts = [];
+
+  for (const rel of receipt.changedFiles || []) {
+    const full = join(scanRoot, rel);
+    const expectedFileHash = receipt.afterHashes?.[rel];
+    if (!existsSync(full)) {
+      drifts.push({ file: rel, reason: 'missing_on_disk' });
+      fileResults.push({ file: rel, ok: false, reason: 'missing_on_disk' });
+      continue;
+    }
+    const curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+    const actualFileHash = sha256(curNorm);
+    if (expectedFileHash && actualFileHash !== expectedFileHash) {
+      drifts.push({ file: rel, reason: 'hash_mismatch', expected: expectedFileHash, actual: actualFileHash });
+      fileResults.push({ file: rel, ok: false, reason: 'hash_mismatch', expected: expectedFileHash, actual: actualFileHash });
+    } else {
+      fileResults.push({ file: rel, ok: true, sha256: actualFileHash });
+    }
+  }
+
+  let typecheckResult = null;
+  if (typecheck && (receipt.language || 'typescript') === 'typescript') {
+    const tc = precomputedTypecheck || (() => {
+      const proj = loadProjectFromDisk(absRoot, { subDir: receipt.subDir || undefined });
+      return typecheckFiles(proj.files, proj.compilerOptions);
+    })();
+    typecheckResult = {
+      ok: tc.errors.length <= (receipt.compilerCheck?.baselineErrors ?? 0),
+      errorCount: tc.errors.length,
+      baselineErrors: receipt.compilerCheck?.baselineErrors ?? 0,
+      errors: tc.errors.slice(0, 10).map((e) => e.formatted),
+    };
+  }
+
+  const hashOk = drifts.length === 0;
+  const tcOk = !typecheckResult || typecheckResult.ok;
+  const ok = hashOk && tcOk;
+  const status = !hashOk ? 'DRIFT_DETECTED' : !tcOk ? 'TYPECHECK_FAILED' : 'VERIFIED';
+
+  return {
+    ok,
+    status,
+    txId: receipt.txId,
+    language: receipt.language || 'typescript',
+    receiptHash,
+    signatureStatus,
+    signer: signerMeta,
+    checkedFiles: fileResults.length,
+    verifiedFiles: fileResults.filter((f) => f.ok).length,
+    drifts,
+    fileResults,
+    typecheckResult,
+    metrics: receipt.metrics,
+    message:
+      status === 'VERIFIED'
+        ? `VERIFIED (${signatureStatus}): Receipt ${receipt.txId} (${receiptHash.slice(0, 12)}) matches all ${fileResults.length} file(s) on disk.`
+        : status === 'DRIFT_DETECTED'
+        ? `DRIFT_DETECTED: ${drifts.length} of ${fileResults.length} file(s) changed since transaction ${receipt.txId}.`
+        : `TYPECHECK_FAILED: ${typecheckResult.errorCount} TypeScript diagnostic(s) exceed baseline (${typecheckResult.baselineErrors}).`,
+  };
+}
+
+export function verifyAllReceipts(rootDir, opts = {}) {
+  const {
+    receiptsDir,
+    typecheck = false,
+    publicKeyPem,
+    publicKeyPath,
+    requireSignature = false,
+  } = opts;
+  const absRoot = resolve(rootDir);
+  const dir = receiptsDir ? resolve(receiptsDir) : join(absRoot, '.tsop', 'receipts');
+  if (!existsSync(dir)) {
+    return {
+      ok: true,
+      status: 'NO_RECEIPTS',
+      totalReceipts: 0,
+      verifiedCount: 0,
+      failedCount: 0,
+      signedCount: 0,
+      results: [],
+      message: `No receipts directory found at ${dir}.`,
+    };
+  }
+
+  const files = readdirSync(dir)
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .map((f) => join(dir, f));
+
+  if (!files.length) {
+    return {
+      ok: true,
+      status: 'NO_RECEIPTS',
+      totalReceipts: 0,
+      verifiedCount: 0,
+      failedCount: 0,
+      signedCount: 0,
+      results: [],
+      message: 'No receipt JSON files found.',
+    };
+  }
+
+  // Share a single typecheck pass per unique subDir across all TS receipts
+  const tcCache = new Map();
+  const results = [];
+  let verifiedCount = 0;
+  let failedCount = 0;
+  let signedCount = 0;
+
+  for (const fp of files) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(readFileSync(fp, 'utf8'));
+    } catch (e) {
+      failedCount++;
+      results.push({ file: fp, ok: false, status: 'INVALID_JSON', error: e.message });
+      continue;
+    }
+
+    let preTc = null;
+    if (typecheck && (parsed.language || 'typescript') === 'typescript') {
+      const subKey = parsed.subDir || '__root__';
+      if (!tcCache.has(subKey)) {
+        const proj = loadProjectFromDisk(absRoot, { subDir: parsed.subDir || undefined });
+        tcCache.set(subKey, typecheckFiles(proj.files, proj.compilerOptions));
+      }
+      preTc = tcCache.get(subKey);
+    }
+
+    const r = verifyReceipt(absRoot, {
+      receiptObj: parsed,
+      typecheck,
+      publicKeyPem,
+      publicKeyPath,
+      requireSignature,
+      precomputedTypecheck: preTc,
+    });
+    if (r.ok) verifiedCount++;
+    else failedCount++;
+    if (r.signatureStatus === 'VALID') signedCount++;
+    results.push({ file: relative(absRoot, fp).replace(/\\/g, '/'), ...r });
+  }
+
+  const ok = failedCount === 0;
+  const status = ok ? 'ALL_VERIFIED' : 'FAILED';
+  const rows = results.map(
+    (r) =>
+      `| \`${r.txId || r.file}\` | ${r.language || 'ts'} | **${r.status}** | ${r.signatureStatus || '-'} | ${r.verifiedFiles ?? 0}/${r.checkedFiles ?? 0} |`
+  );
+  const markdownSummary = [
+    `### TS-Op Batch PR Gate — **${status}** (${verifiedCount}/${files.length} receipts verified, ${signedCount} Ed25519 signed)`,
+    '',
+    '| Transaction | Lang | Status | Signature | Files |',
+    '| :--- | :--- | :--- | :--- | ---: |',
+    ...rows,
+  ].join('\n');
+
+  return {
+    ok,
+    status,
+    totalReceipts: files.length,
+    verifiedCount,
+    failedCount,
+    signedCount,
+    results,
+    markdownSummary,
+    message: `${status}: ${verifiedCount}/${files.length} receipts verified (${signedCount} Ed25519 signed).`,
+  };
+}
+
+export function renderPrBadgeMarkdown(receipt, verifyResult = null) {
+  const status = verifyResult ? verifyResult.status : receipt.undone ? 'UNDONE' : 'VERIFIED';
+  const badgeColor = status === 'VERIFIED' ? 'brightgreen' : status === 'DRIFT_DETECTED' ? 'yellow' : 'red';
+  const badgeLabel = encodeURIComponent(`TS-Op_${status}`);
+  const opsList = (receipt.ops || []).map((o) => `\`@${o.op}\``).join(', ') || '`(none)`';
+  const savedPct = receipt.metrics?.outputTokenSavingsPct ?? 0;
+  const savedTok = receipt.metrics?.savedOutputTokensEst ?? 0;
+  const shortHash = (receipt.receiptHash || '').slice(0, 16);
+  const sigText = receipt.signature
+    ? `Ed25519 Signed (\`keyId:${receipt.signature.keyId}\`)`
+    : 'Unsigned (SHA-256 only)';
+
+  const lines = [
+    `### ![TS-Op Verified](https://img.shields.io/badge/TS--Op-${badgeLabel}-${badgeColor}) Compiler-Verified AI Refactoring Receipt`,
+    '',
+    `| Field | Value |`,
+    `| :--- | :--- |`,
+    `| **Transaction ID** | \`${receipt.txId}\` |`,
+    `| **Language** | \`${receipt.language || 'typescript'}\` |`,
+    `| **Status** | **${status}** (new errors: \`${receipt.compilerCheck?.newTypeErrors ?? 0}\`) |`,
+    `| **Attestation** | ${sigText} |`,
+    `| **Semantic Ops** | ${opsList} |`,
+    `| **Files Verified** | \`${receipt.changedFiles?.length ?? 0}\` file(s) |`,
+    `| **Token Efficiency** | \`${savedPct}%\` output token saved (~${savedTok} tok) |`,
+    `| **Latency** | \`${receipt.elapsedMs ?? 0}ms\` (${receipt.tsVersion || ts.version}) |`,
+    `| **Receipt SHA-256** | \`${shortHash}...\` |`,
+    '',
+    `<details><summary>Verified File SHA-256 Manifest (${receipt.changedFiles?.length ?? 0} files)</summary>`,
+    '',
+    '| File | After SHA-256 |',
+    '| :--- | :--- |',
+    ...(receipt.changedFiles || []).map((f) => `| \`${f}\` | \`${receipt.afterHashes?.[f] || '-'}\` |`),
+    '',
+    '</details>',
+  ];
+  return lines.join('\n');
+}

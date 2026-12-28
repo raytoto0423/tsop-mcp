@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+# Gemini-pyop-worker.py — v0.4.0 Op-Protocol v1 Python AST + Tokenize Semantic Refactoring Worker
+# Zero external dependencies (Python 3.8+ stdlib `ast` + `tokenize`).
+# Supports: map, @rename (Symbol | Class.method), @addparam (Func | Class.method + call-site args), @move
+
+import ast
+import io
+import json
+import sys
+import tokenize
+
+
+def compute_line_offsets(src):
+    offsets = [0]
+    for line in src.splitlines(True):
+        offsets.append(offsets[-1] + len(line))
+    return offsets
+
+
+def pos_to_offset(offsets, lineno, col):
+    return offsets[lineno - 1] + col
+
+
+def tokenize_source(src):
+    tokens = []
+    reader = io.StringIO(src).readline
+    for tok in tokenize.generate_tokens(reader):
+        tokens.append(tok)
+    return tokens
+
+
+def apply_edits(src, edits):
+    # edits: list of (start_offset, end_offset, replacement)
+    # Deduplicate identical spans and apply from end to start
+    unique = {}
+    for s, e, rep in edits:
+        unique[(s, e)] = rep
+    ordered = sorted(unique.items(), key=lambda kv: (kv[0][0], kv[0][1]), reverse=True)
+    out = src
+    for (s, e), rep in ordered:
+        out = out[:s] + rep + out[e:]
+    return out
+
+
+def rel_to_module(rel_path):
+    p = rel_path.replace("\\", "/")
+    if p.endswith(".py"):
+        p = p[:-3]
+    if p.endswith("/__init__"):
+        p = p[:-9]
+    elif p == "__init__":
+        p = ""
+    return p.replace("/", ".")
+
+
+def module_matches(import_mod, target_mod, target_stem):
+    if not import_mod:
+        return False
+    if import_mod == target_mod or import_mod == target_stem:
+        return True
+    if target_mod.endswith("." + import_mod) or import_mod.endswith("." + target_stem):
+        return True
+    return False
+
+
+def build_symbol_map(files):
+    lines = []
+    total_chars = 0
+    for rel in sorted(files.keys()):
+        src = files[rel]
+        total_chars += len(src)
+        try:
+            tree = ast.parse(src, filename=rel)
+        except SyntaxError as exc:
+            lines.append("{}: <SyntaxError line {}>".format(rel, exc.lineno))
+            continue
+        entries = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+                arg_names = [a.arg for a in node.args.args]
+                entries.append("{}{}({})".format(prefix, node.name, ", ".join(arg_names)))
+            elif isinstance(node, ast.ClassDef):
+                methods = []
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        m_args = [a.arg for a in item.args.args]
+                        methods.append("{}({})".format(item.name, ", ".join(m_args)))
+                entries.append("class {}{{ {} }}".format(node.name, "; ".join(methods)))
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        entries.append("const {}".format(t.id))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                entries.append("const {}".format(node.target.id))
+        lines.append("{}: {}".format(rel, " | ".join(entries) if entries else "(empty)"))
+    symbol_map = "\n".join(lines)
+    return {
+        "ok": True,
+        "language": "python",
+        "fileCount": len(files),
+        "totalSourceChars": total_chars,
+        "mapChars": len(symbol_map),
+        "compressionPct": round((1.0 - (len(symbol_map) / float(max(1, total_chars)))) * 100.0, 1),
+        "symbolMap": symbol_map,
+    }
+
+
+def find_def_name_token(tokens, def_node, target_name):
+    # Find the exact NAME token matching target_name after `def` / `class` keyword starting at def_node.lineno
+    start_line = def_node.lineno
+    end_line = getattr(def_node, "end_lineno", start_line + 5)
+    saw_kw = False
+    for tok in tokens:
+        if tok.start[0] < start_line:
+            continue
+        if tok.start[0] > end_line:
+            break
+        if tok.type == tokenize.NAME and tok.string in ("def", "class"):
+            saw_kw = True
+            continue
+        if saw_kw and tok.type == tokenize.NAME and tok.string == target_name:
+            return tok
+    return None
+
+
+def find_attr_token(tokens, attr_node, attr_name):
+    # Locate the exact NAME token for `.attr_name` at the end of attr_node span
+    s_pos = (attr_node.lineno, attr_node.col_offset)
+    e_pos = (getattr(attr_node, "end_lineno", attr_node.lineno), getattr(attr_node, "end_col_offset", 10**9))
+    candidates = []
+    prev_tok = None
+    for tok in tokens:
+        if tok.start >= s_pos and tok.end <= e_pos:
+            if tok.type == tokenize.NAME and tok.string == attr_name:
+                if prev_tok is not None and prev_tok.type == tokenize.OP and prev_tok.string == ".":
+                    candidates.append(tok)
+        if tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.COMMENT):
+            prev_tok = tok
+    return candidates[-1] if candidates else None
+
+
+def find_import_name_token(tokens, import_node, old_name):
+    s_line = import_node.lineno
+    e_line = getattr(import_node, "end_lineno", s_line)
+    saw_import = False
+    prev_tok = None
+    for tok in tokens:
+        if tok.start[0] < s_line:
+            continue
+        if tok.start[0] > e_line:
+            break
+        if tok.type == tokenize.NAME and tok.string == "import":
+            saw_import = True
+            prev_tok = tok
+            continue
+        if saw_import and tok.type == tokenize.NAME and tok.string == old_name:
+            if prev_tok is None or prev_tok.string != "as":
+                return tok
+        if tok.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT):
+            prev_tok = tok
+    return None
+
+
+def op_rename(files, target_file, symbol, new_name):
+    if target_file not in files:
+        raise ValueError("Target Python file not found: {}".format(target_file))
+    if not new_name.isidentifier():
+        raise ValueError("Invalid Python identifier: {}".format(new_name))
+
+    is_member = "." in symbol
+    target_mod = rel_to_module(target_file)
+    target_stem = target_mod.split(".")[-1] if target_mod else ""
+
+    if is_member:
+        cls_name, method_name = symbol.split(".", 1)
+        tree0 = ast.parse(files[target_file], filename=target_file)
+        found_cls = None
+        found_method = None
+        for n in tree0.body:
+            if isinstance(n, ast.ClassDef) and n.name == cls_name:
+                found_cls = n
+                for item in n.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
+                        found_method = item
+                        break
+        if found_cls is None or found_method is None:
+            raise ValueError("Class method {} not found in {}".format(symbol, target_file))
+
+        next_files = dict(files)
+        for rel, src in files.items():
+            tree = ast.parse(src, filename=rel)
+            tokens = tokenize_source(src)
+            offsets = compute_line_offsets(src)
+            edits = []
+
+            if rel == target_file:
+                for n in tree.body:
+                    if isinstance(n, ast.ClassDef) and n.name == cls_name:
+                        for item in n.body:
+                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == method_name:
+                                tok = find_def_name_token(tokens, item, method_name)
+                                if tok:
+                                    edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == method_name:
+                    tok = find_attr_token(tokens, node, method_name)
+                    if tok:
+                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+
+            if edits:
+                next_files[rel] = apply_edits(src, edits)
+        return next_files
+
+    # Top-level symbol rename
+    tree0 = ast.parse(files[target_file], filename=target_file)
+    found_top = None
+    for n in tree0.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == symbol:
+            found_top = n
+            break
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == symbol:
+                    found_top = n
+                    break
+        if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == symbol:
+            found_top = n
+            break
+    if found_top is None:
+        raise ValueError("Top-level symbol '{}' not found in {}".format(symbol, target_file))
+
+    next_files = dict(files)
+    for rel, src in files.items():
+        tree = ast.parse(src, filename=rel)
+        tokens = tokenize_source(src)
+        offsets = compute_line_offsets(src)
+        edits = []
+
+        imported_directly = False
+        module_aliases = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and module_matches(node.module, target_mod, target_stem):
+                for alias in node.names:
+                    if alias.name == symbol:
+                        tok = find_import_name_token(tokens, node, symbol)
+                        if tok:
+                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+                        if alias.asname is None:
+                            imported_directly = True
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if module_matches(alias.name, target_mod, target_stem):
+                        module_aliases.add(alias.asname or alias.name.split(".")[-1])
+
+        if rel == target_file:
+            for n in tree.body:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == symbol:
+                    tok = find_def_name_token(tokens, n, symbol)
+                    if tok:
+                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id == symbol:
+                    s = pos_to_offset(offsets, node.lineno, node.col_offset)
+                    edits.append((s, s + len(symbol), new_name))
+        else:
+            if imported_directly:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Name) and node.id == symbol:
+                        s = pos_to_offset(offsets, node.lineno, node.col_offset)
+                        edits.append((s, s + len(symbol), new_name))
+            if module_aliases:
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and node.attr == symbol
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in module_aliases
+                    ):
+                        tok = find_attr_token(tokens, node, symbol)
+                        if tok:
+                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name))
+
+        if edits:
+            next_files[rel] = apply_edits(src, edits)
+    return next_files
+
+
+def find_def_param_close_paren(tokens, func_node):
+    # Find the matching `)` closing the parameter list of func_node
+    start_line = func_node.lineno
+    saw_def = False
+    depth = 0
+    in_params = False
+    has_existing_args = (
+        len(func_node.args.args) > 0
+        or len(getattr(func_node.args, "posonlyargs", [])) > 0
+        or len(func_node.args.kwonlyargs) > 0
+        or func_node.args.vararg is not None
+        or func_node.args.kwarg is not None
+    )
+    for tok in tokens:
+        if tok.start[0] < start_line:
+            continue
+        if not saw_def:
+            if tok.type == tokenize.NAME and tok.string == "def":
+                saw_def = True
+            continue
+        if tok.type == tokenize.OP and tok.string == "(":
+            depth += 1
+            in_params = True
+        elif tok.type == tokenize.OP and tok.string == ")" and in_params:
+            depth -= 1
+            if depth == 0:
+                return tok, has_existing_args
+    return None, has_existing_args
+
+
+def find_call_close_paren(tokens, call_node):
+    s_pos = (call_node.lineno, call_node.col_offset)
+    e_pos = (getattr(call_node, "end_lineno", call_node.lineno), getattr(call_node, "end_col_offset", 10**9))
+    func_end = (
+        getattr(call_node.func, "end_lineno", call_node.lineno),
+        getattr(call_node.func, "end_col_offset", call_node.col_offset),
+    )
+    depth = 0
+    started = False
+    for tok in tokens:
+        if tok.start < func_end or tok.end > e_pos:
+            continue
+        if tok.type == tokenize.OP and tok.string == "(":
+            depth += 1
+            started = True
+        elif tok.type == tokenize.OP and tok.string == ")" and started:
+            depth -= 1
+            if depth == 0:
+                return tok
+    return None
+
+
+def op_addparam(files, target_file, func_spec, param_decl, call_arg):
+    if target_file not in files:
+        raise ValueError("Target Python file not found: {}".format(target_file))
+    is_member = "." in func_spec
+    target_mod = rel_to_module(target_file)
+    target_stem = target_mod.split(".")[-1] if target_mod else ""
+
+    tree0 = ast.parse(files[target_file], filename=target_file)
+    target_func = None
+    cls_name = None
+    func_name = func_spec
+    if is_member:
+        cls_name, func_name = func_spec.split(".", 1)
+        for n in tree0.body:
+            if isinstance(n, ast.ClassDef) and n.name == cls_name:
+                for item in n.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == func_name:
+                        target_func = item
+                        break
+    else:
+        for n in tree0.body:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func_name:
+                target_func = n
+                break
+    if target_func is None:
+        raise ValueError("Function '{}' not found in {}".format(func_spec, target_file))
+
+    next_files = dict(files)
+    for rel, src in files.items():
+        tree = ast.parse(src, filename=rel)
+        tokens = tokenize_source(src)
+        offsets = compute_line_offsets(src)
+        edits = []
+
+        if rel == target_file:
+            t_node = None
+            if is_member:
+                for n in tree.body:
+                    if isinstance(n, ast.ClassDef) and n.name == cls_name:
+                        for item in n.body:
+                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == func_name:
+                                t_node = item
+            else:
+                for n in tree.body:
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func_name:
+                        t_node = n
+            if t_node is not None:
+                close_tok, has_args = find_def_param_close_paren(tokens, t_node)
+                if close_tok is None:
+                    raise ValueError("Could not locate parameter list for {}".format(func_spec))
+                ins = (", " if has_args else "") + param_decl
+                pos = pos_to_offset(offsets, *close_tok.start)
+                edits.append((pos, pos, ins))
+
+        if call_arg and call_arg != "_":
+            direct_names = set()
+            module_aliases = set()
+            if not is_member:
+                if rel == target_file:
+                    direct_names.add(func_name)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and module_matches(node.module, target_mod, target_stem):
+                        for alias in node.names:
+                            if alias.name == func_name:
+                                direct_names.add(alias.asname or alias.name)
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if module_matches(alias.name, target_mod, target_stem):
+                                module_aliases.add(alias.asname or alias.name.split(".")[-1])
+
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                matched = False
+                if is_member:
+                    if isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
+                        matched = True
+                else:
+                    if isinstance(node.func, ast.Name) and node.func.id in direct_names:
+                        matched = True
+                    elif (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr == func_name
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in module_aliases
+                    ):
+                        matched = True
+                if matched:
+                    close_tok = find_call_close_paren(tokens, node)
+                    if close_tok is not None:
+                        has_call_args = (len(node.args) + len(node.keywords)) > 0
+                        ins = (", " if has_call_args else "") + call_arg
+                        pos = pos_to_offset(offsets, *close_tok.start)
+                        edits.append((pos, pos, ins))
+
+        if edits:
+            next_files[rel] = apply_edits(src, edits)
+    return next_files
+
+
+def op_move(files, from_file, symbol, to_file):
+    if from_file not in files:
+        raise ValueError("Source Python file not found: {}".format(from_file))
+    if from_file == to_file:
+        return dict(files)
+
+    src_from = files[from_file]
+    tree_from = ast.parse(src_from, filename=from_file)
+    target_node = None
+    for n in tree_from.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == symbol:
+            target_node = n
+            break
+    if target_node is None:
+        raise ValueError("Movable top-level def/class '{}' not found in {}".format(symbol, from_file))
+
+    start_line = target_node.lineno
+    if getattr(target_node, "decorator_list", None):
+        start_line = min(start_line, min(d.lineno for d in target_node.decorator_list))
+    end_line = getattr(target_node, "end_lineno", target_node.lineno)
+
+    lines_from = src_from.splitlines(True)
+    extracted = "".join(lines_from[start_line - 1 : end_line])
+    if not extracted.endswith("\n"):
+        extracted += "\n"
+
+    remaining_lines = lines_from[: start_line - 1] + lines_from[end_line:]
+    new_from_src = "".join(remaining_lines).lstrip("\n")
+
+    old_mod = rel_to_module(from_file)
+    old_stem = old_mod.split(".")[-1] if old_mod else ""
+    new_mod = rel_to_module(to_file)
+
+    # If from_file still uses `symbol`, add an import from new_mod
+    try:
+        rem_tree = ast.parse(new_from_src, filename=from_file)
+        still_used = any(isinstance(n, ast.Name) and n.id == symbol for n in ast.walk(rem_tree))
+        if still_used:
+            new_from_src = "from {} import {}\n{}".format(new_mod, symbol, new_from_src)
+    except SyntaxError:
+        pass
+
+    next_files = dict(files)
+    next_files[from_file] = new_from_src
+
+    existing_to = files.get(to_file, "")
+    if existing_to and not existing_to.endswith("\n\n"):
+        sep = "\n" if existing_to.endswith("\n") else "\n\n"
+    else:
+        sep = ""
+    next_files[to_file] = existing_to + sep + extracted
+
+    # Update `from old_mod import ...` across all other files
+    for rel, src in list(next_files.items()):
+        if rel == to_file:
+            continue
+        tree = ast.parse(src, filename=rel)
+        lines = src.splitlines(True)
+        changed = False
+        # Process bottom-up to preserve line numbers
+        imp_nodes = [
+            n
+            for n in tree.body
+            if isinstance(n, ast.ImportFrom) and module_matches(n.module, old_mod, old_stem)
+        ]
+        for imp in sorted(imp_nodes, key=lambda n: n.lineno, reverse=True):
+            names = imp.names
+            matching = [a for a in names if a.name == symbol]
+            if not matching:
+                continue
+            others = [a for a in names if a.name != symbol]
+            s_idx = imp.lineno - 1
+            e_idx = getattr(imp, "end_lineno", imp.lineno)
+            # Determine module prefix style (relative vs dotted)
+            new_imp_mod = new_mod
+            moved_spec = ", ".join(
+                "{} as {}".format(a.name, a.asname) if a.asname else a.name for a in matching
+            )
+            replacement_lines = []
+            if others:
+                other_spec = ", ".join(
+                    "{} as {}".format(a.name, a.asname) if a.asname else a.name for a in others
+                )
+                dots = "." * (imp.level or 0)
+                replacement_lines.append("from {}{} import {}\n".format(dots, imp.module or "", other_spec))
+            replacement_lines.append("from {} import {}\n".format(new_imp_mod, moved_spec))
+            lines = lines[:s_idx] + replacement_lines + lines[e_idx:]
+            changed = True
+        if changed:
+            next_files[rel] = "".join(lines)
+
+    return next_files
+
+
+def verify_syntax(files):
+    errors = []
+    for rel, src in sorted(files.items()):
+        try:
+            compile(src, rel, "exec")
+        except SyntaxError as exc:
+            errors.append("{}:{}: SyntaxError: {}".format(rel, exc.lineno or 0, exc.msg))
+    return errors
+
+
+def main():
+    raw = sys.stdin.read()
+    req = json.loads(raw)
+    cmd = req.get("command")
+    files = req.get("files", {})
+
+    if cmd == "map":
+        res = build_symbol_map(files)
+        sys.stdout.write(json.dumps(res))
+        return
+
+    if cmd == "apply":
+        ops = req.get("ops", [])
+        cur = dict(files)
+        executed = []
+        for op in ops:
+            kind = op.get("op")
+            if kind == "rename":
+                cur = op_rename(cur, op["file"], op["symbol"], op["newName"])
+                executed.append(op)
+            elif kind == "addparam":
+                cur = op_addparam(cur, op["file"], op["symbol"], op["paramDecl"], op.get("callArg"))
+                executed.append(op)
+            elif kind == "move":
+                cur = op_move(cur, op["fromFile"], op["symbol"], op["toFile"])
+                executed.append(op)
+            else:
+                raise ValueError("Unsupported Py-Op command: @{}".format(kind))
+
+        before_errors = verify_syntax(files)
+        after_errors = verify_syntax(cur)
+        new_errors = [e for e in after_errors if e not in set(before_errors)]
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": len(new_errors) == 0,
+                    "afterFiles": cur,
+                    "executedOps": executed,
+                    "baselineErrors": len(before_errors),
+                    "newErrors": new_errors,
+                    "pythonVersion": "{}.{}.{}".format(*sys.version_info[:3]),
+                }
+            )
+        )
+        return
+
+    raise ValueError("Unknown worker command: {}".format(cmd))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}))
+        sys.exit(0)

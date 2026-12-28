@@ -1,0 +1,73 @@
+{
+  "name": "tsop-mcp",
+  "version": "0.5.1",
+  "description": "Compiler-backed semantic refactoring MCP server & CLI (TS-Op + Py-Op + Rs-Op) with atomic rollback, Ed25519 receipts, and Git PR audit.",
+  "type": "module",
+  "license": "MIT",
+  "author": "raytoto0423 <dhhwang423@gmail.com>",
+  "homepage": "https://github.com/raytoto0423/tsop-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raytoto0423/tsop-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/raytoto0423/tsop-mcp/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "keywords": [
+    "typescript",
+    "mcp",
+    "model-context-protocol",
+    "ai-coding",
+    "refactoring",
+    "compiler-api",
+    "ast",
+    "code-verification",
+    "polyglot",
+    "agent-skills"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "tsop": "Gemini-tsop-cli.mjs",
+    "tsop-mcp": "Gemini-tsop-cli.mjs"
+  },
+  "exports": {
+    ".": "./Gemini-tsop-engine.mjs",
+    "./mcp": "./Gemini-tsop-mcp.mjs",
+    "./protocol": "./Gemini-op-protocol.mjs",
+    "./rust": "./Gemini-rsop-adapter.mjs",
+    "./python": "./Gemini-pyop-adapter.mjs"
+  },
+  "files": [
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "Gemini-tsop-engine.mjs",
+    "Gemini-tsop-daemon.mjs",
+    "Gemini-pyop-adapter.mjs",
+    "Gemini-pyop-worker.py",
+    "Gemini-rsop-adapter.mjs",
+    "Gemini-op-protocol.mjs",
+    "Gemini-op-protocol-v1.schema.json",
+    "Gemini-tsop-mcp.mjs",
+    "Gemini-tsop-cli.mjs",
+    "Gemini-SKILL.md",
+    "Gemini-cursor-rule.mdc",
+    "GPT-example"
+  ],
+  "scripts": {
+    "mcp": "node ./Gemini-tsop-mcp.mjs",
+    "cli": "node ./Gemini-tsop-cli.mjs",
+    "demo": "node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json",
+    "test:smoke": "node ./Gemini-tsop-cli.mjs --help && node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  }
+}

@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to `tsop-mcp` are documented in this file.
+
+## [0.5.1] - 2026-12-28
+
+### Added
+- Public GitHub repository metadata (`repository`, `homepage`, `bugs`, `author`) in `package.json`.
+- GitHub Actions OIDC Trusted Publishing workflow (`.github/workflows/publish.yml`) with npm Provenance (`--provenance`) and tag-to-version consistency guard.
+- Multi-Node CI workflow (`.github/workflows/ci.yml`) covering Node.js 20, 22, and 24 for CLI, MCP JSON-RPC handshake, and `npm pack --dry-run`.
+- `CHANGELOG.md`, `SECURITY.md`, and upgraded `README.md` with badges and 30-second comparison table.
+
+### Unchanged (Verified Baseline)
+- Zero changes to the core `v0.5.0` engine, MCP server, CLI, or polyglot adapters (byte-for-byte identical to the 108/108 verified baseline).
+
+## [0.5.0] - 2026-12-28
+
+### Added
+- Initial public beta release on npm (`tsop-mcp@0.5.0`).
+- Compiler-backed TypeScript refactoring engine (`@rename`, `@addparam`, `@removeparam`, `@reorderparam`, `@move`, `@organize`) with atomic rollback.
+- Polyglot `Op-Protocol v1.0` SDK with Python (`Py-Op`) and Rust (`Rs-Op`) adapters and JSON Schema validation.
+- Local watcher daemon, Ed25519 multi-key trust store, and Git PR compliance auditor (`tsop audit`).
+- 16 MCP tools over `stdio` + CLI (`tsop` / `tsop-mcp`).

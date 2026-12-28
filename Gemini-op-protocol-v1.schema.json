@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://op-protocol.dev/schemas/op-protocol-v1.schema.json",
+  "title": "Op-Protocol v1 Specification (Verification Receipt, Org Trust Store & Git PR Audit)",
+  "description": "Formal JSON Schema for compiler-backed polyglot AI refactoring receipts (TS-Op, Py-Op, Rs-Op, and custom adapters), Ed25519 multi-key trust stores, and Git PR compliance audits.",
+  "$defs": {
+    "OpCommand": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["rename", "addparam", "dropparam", "reorderparam", "move", "organize", "replace"]
+        },
+        "file": { "type": "string" },
+        "fromFile": { "type": "string" },
+        "toFile": { "type": "string" },
+        "symbol": { "type": "string" },
+        "newName": { "type": "string" },
+        "paramDecl": { "type": "string" },
+        "callArg": { "type": ["string", "null"] }
+      }
+    },
+    "Ed25519Signature": {
+      "type": "object",
+      "required": ["alg", "keyId", "sig"],
+      "additionalProperties": false,
+      "properties": {
+        "alg": { "const": "Ed25519" },
+        "keyId": { "type": "string", "pattern": "^[a-f0-9]{16}$" },
+        "sig": { "type": "string", "minLength": 64 }
+      }
+    },
+    "VerificationReceiptV1": {
+      "type": "object",
+      "required": [
+        "schema",
+        "language",
+        "txId",
+        "timestamp",
+        "engineVersion",
+        "ops",
+        "changedFiles",
+        "beforeHashes",
+        "afterHashes",
+        "compilerCheck",
+        "receiptHash"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "enum": ["op-verification-receipt/v1", "tsop-verification-receipt/v1"]
+        },
+        "language": { "type": "string", "minLength": 1 },
+        "txId": { "type": "string", "minLength": 4 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "engineVersion": { "type": "string" },
+        "tsVersion": { "type": "string" },
+        "subDir": { "type": ["string", "null"] },
+        "undone": { "type": "boolean" },
+        "ops": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OpCommand" }
+        },
+        "changedFiles": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "createdFiles": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "beforeHashes": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "null"] }
+        },
+        "afterHashes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "compilerCheck": {
+          "type": "object",
+          "required": ["baselineErrors", "newTypeErrors", "passed"],
+          "properties": {
+            "baselineErrors": { "type": "integer", "minimum": 0 },
+            "newTypeErrors": { "type": "integer", "minimum": 0 },
+            "passed": { "type": "boolean" }
+          }
+        },
+        "policyCheck": {
+          "type": "object",
+          "properties": {
+            "passed": { "type": "boolean" }
+          }
+        },
+        "metrics": { "type": "object" },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "receiptHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "signature": { "$ref": "#/$defs/Ed25519Signature" }
+      }
+    },
+    "TrustStoreV1": {
+      "type": "object",
+      "required": ["schema", "keys"],
+      "properties": {
+        "schema": { "const": "op-trust-store/v1" },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["keyId", "alg", "owner", "role", "status", "publicKeyPem"],
+            "properties": {
+              "keyId": { "type": "string", "pattern": "^[a-f0-9]{16}$" },
+              "alg": { "const": "Ed25519" },
+              "owner": { "type": "string" },
+              "role": { "type": "string", "enum": ["developer", "ci-bot", "agent", "admin"] },
+              "status": { "type": "string", "enum": ["active", "revoked"] },
+              "addedAt": { "type": "string" },
+              "revokedAt": { "type": "string" },
+              "revokedReason": { "type": "string" },
+              "publicKeyPem": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/VerificationReceiptV1"
+}

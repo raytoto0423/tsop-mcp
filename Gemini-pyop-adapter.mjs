@@ -1,0 +1,288 @@
+// Gemini-pyop-adapter.mjs — v0.4.0 Op-Protocol v1 Python Adapter (Py-Op)
+// Shares the exact same Op-Protocol v1 syntax, unified diff metrics, transaction journal,
+// and SHA-256 / Ed25519 cryptographic PR verification receipts as TS-Op.
+
+import { spawnSync } from 'node:child_process';
+import {
+  readFileSync,
+  writeFileSync,
+  readdirSync,
+  existsSync,
+  mkdirSync,
+} from 'node:fs';
+import { join, relative, dirname, resolve, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ENGINE_VERSION,
+  sha256,
+  loadPolicy,
+  buildUnifiedDiffAndMetrics,
+  getJournalFile,
+  appendJournalEntry,
+} from './Gemini-tsop-engine.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WORKER_PATH = join(__dirname, 'Gemini-pyop-worker.py');
+
+const PY_IGNORE_DIRS = new Set([
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.git',
+  '.tsop',
+  '.mypy_cache',
+  '.pytest_cache',
+  'node_modules',
+  'dist',
+  'build',
+]);
+
+let cachedPythonBin = null;
+export function detectPythonBinary() {
+  if (cachedPythonBin) return cachedPythonBin;
+  for (const bin of ['python', 'python3', 'py']) {
+    const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    if (r.status === 0) {
+      cachedPythonBin = bin;
+      return bin;
+    }
+  }
+  return null;
+}
+
+export function loadPythonProjectFromDisk(rootDir, opts = {}) {
+  const absRoot = resolve(rootDir);
+  const scanRoot = opts.subDir ? resolve(absRoot, opts.subDir) : absRoot;
+  if (!existsSync(scanRoot)) throw new Error(`Directory not found: ${scanRoot}`);
+
+  const files = {};
+  const lineEndings = {};
+
+  function walk(dir) {
+    for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+      if (PY_IGNORE_DIRS.has(dirent.name)) continue;
+      const full = join(dir, dirent.name);
+      if (dirent.isDirectory()) {
+        walk(full);
+      } else if (dirent.isFile() && extname(dirent.name) === '.py') {
+        const rel = relative(scanRoot, full).replace(/\\/g, '/');
+        const raw = readFileSync(full, 'utf8');
+        lineEndings[rel] = raw.includes('\r\n') ? '\r\n' : '\n';
+        files[rel] = raw.replace(/\r\n/g, '\n');
+      }
+    }
+  }
+  walk(scanRoot);
+  return { absRoot, scanRoot, files, lineEndings };
+}
+
+export function parsePyOps(opsText) {
+  const ops = [];
+  const lines = String(opsText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
+
+  for (const line of lines) {
+    let m;
+    if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
+      ops.push({ op: 'rename', file: m[1].replace(/\\/g, '/'), symbol: m[2], newName: m[3] });
+    } else if ((m = line.match(/^@addparam\s+(\S+)\s+(\S+)\s+\(([^)]+)\)(?:\s+call:(.+))?$/))) {
+      ops.push({
+        op: 'addparam',
+        file: m[1].replace(/\\/g, '/'),
+        symbol: m[2],
+        paramDecl: m[3].trim(),
+        callArg: m[4] ? m[4].trim() : null,
+      });
+    } else if ((m = line.match(/^@move\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
+      ops.push({
+        op: 'move',
+        fromFile: m[1].replace(/\\/g, '/'),
+        symbol: m[2],
+        toFile: m[3].replace(/\\/g, '/'),
+      });
+    } else {
+      throw new Error(`Unsupported Py-Op syntax: ${line}`);
+    }
+  }
+  if (!ops.length) throw new Error('No Py-Op commands provided.');
+  return ops;
+}
+
+function runPyWorker(payload) {
+  const pyBin = detectPythonBinary();
+  if (!pyBin) {
+    throw new Error('Python 3.8+ runtime not found on PATH (required for Py-Op adapter).');
+  }
+  const r = spawnSync(pyBin, [WORKER_PATH], {
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 30000,
+  });
+  if (r.error) throw r.error;
+  const out = (r.stdout || '').trim();
+  if (!out) {
+    throw new Error(`Py-Op worker returned empty output: ${(r.stderr || '').trim()}`);
+  }
+  return JSON.parse(out);
+}
+
+export function buildPythonSymbolMap(rootDir, opts = {}) {
+  const t0 = Date.now();
+  const proj = loadPythonProjectFromDisk(rootDir, opts);
+  const res = runPyWorker({ command: 'map', files: proj.files });
+  if (!res.ok) throw new Error(res.error || 'Py-Op map failed');
+  return { ...res, elapsedMs: Date.now() - t0 };
+}
+
+export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
+  const { subDir, dryRun = false, strictCheck = true, recordJournal = true } = opts;
+  const t0 = Date.now();
+  const proj = loadPythonProjectFromDisk(rootDir, { subDir });
+  const parsedOps = parsePyOps(opsText);
+  const workerRes = runPyWorker({ command: 'apply', files: proj.files, ops: parsedOps });
+
+  if (workerRes.error) {
+    return {
+      ok: false,
+      language: 'python',
+      applied: false,
+      rolledBack: true,
+      dryRun,
+      elapsedMs: Date.now() - t0,
+      executedOps: [],
+      changedFiles: [],
+      newTypeErrors: [],
+      message: `Py-Op error: ${workerRes.error}`,
+    };
+  }
+
+  const afterFiles = workerRes.afterFiles || proj.files;
+  const diffInfo = buildUnifiedDiffAndMetrics(proj.files, afterFiles, opsText);
+
+  if (strictCheck && !workerRes.ok) {
+    return {
+      ok: false,
+      language: 'python',
+      applied: false,
+      rolledBack: true,
+      dryRun,
+      elapsedMs: Date.now() - t0,
+      executedOps: workerRes.executedOps || parsedOps,
+      changedFiles: diffInfo.changedFiles,
+      newTypeErrors: workerRes.newErrors || [],
+      diff: diffInfo.diff,
+      metrics: diffInfo.metrics,
+      message: `Py-Op transaction aborted & rolled back: ${(workerRes.newErrors || []).length} Python syntax error(s) detected.`,
+    };
+  }
+
+  const writtenFiles = [];
+  const createdFiles = [];
+  let txId = null;
+
+  if (!dryRun) {
+    for (const [rel, nextText] of Object.entries(afterFiles)) {
+      if (proj.files[rel] !== nextText) {
+        const target = join(proj.scanRoot, rel);
+        const isNew = !(rel in proj.files);
+        mkdirSync(dirname(target), { recursive: true });
+        const eol = proj.lineEndings[rel] || '\n';
+        const outText = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
+        writeFileSync(target, outText, 'utf8');
+        writtenFiles.push(rel);
+        if (isNew) createdFiles.push(rel);
+      }
+    }
+
+    if (recordJournal && writtenFiles.length > 0) {
+      const policy = loadPolicy(proj.absRoot);
+      txId = `pytx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const beforeSnapshots = {};
+      const beforeHashes = {};
+      const afterHashes = {};
+      const lineEndingsSubset = {};
+      for (const rel of writtenFiles) {
+        const prev = rel in proj.files ? proj.files[rel] : null;
+        beforeSnapshots[rel] = prev;
+        beforeHashes[rel] = prev === null ? null : sha256(prev);
+        afterHashes[rel] = sha256(afterFiles[rel]);
+        if (proj.lineEndings[rel]) lineEndingsSubset[rel] = proj.lineEndings[rel];
+      }
+      appendJournalEntry(getJournalFile(proj.absRoot, policy), {
+        type: 'apply',
+        language: 'python',
+        txId,
+        timestamp: new Date().toISOString(),
+        engineVersion: ENGINE_VERSION,
+        runtimeVersion: `Python ${workerRes.pythonVersion}`,
+        subDir: subDir || null,
+        opsText,
+        executedOps: workerRes.executedOps || parsedOps,
+        changedFiles: writtenFiles,
+        createdFiles,
+        baselineErrors: workerRes.baselineErrors ?? 0,
+        newTypeErrorCount: (workerRes.newErrors || []).length,
+        beforeSnapshots,
+        beforeHashes,
+        afterHashes,
+        lineEndings: lineEndingsSubset,
+        metrics: diffInfo.metrics,
+        elapsedMs: Date.now() - t0,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    language: 'python',
+    runtimeVersion: `Python ${workerRes.pythonVersion}`,
+    txId,
+    applied: !dryRun,
+    rolledBack: false,
+    dryRun,
+    elapsedMs: Date.now() - t0,
+    executedOps: workerRes.executedOps || parsedOps,
+    changedFiles: diffInfo.changedFiles,
+    writtenFiles,
+    createdFiles,
+    linesAdded: diffInfo.linesAdded,
+    linesRemoved: diffInfo.linesRemoved,
+    baselineErrors: workerRes.baselineErrors ?? 0,
+    newTypeErrors: workerRes.newErrors || [],
+    diff: diffInfo.diff,
+    metrics: diffInfo.metrics,
+  };
+}
+
+export function planPythonTransactionOnDisk(rootDir, opsText, opts = {}) {
+  const res = executePythonTransactionOnDisk(rootDir, opsText, {
+    ...opts,
+    dryRun: true,
+    recordJournal: false,
+  });
+  const fileCount = res.changedFiles?.length || 0;
+  const totalLines = (res.linesAdded || 0) + (res.linesRemoved || 0);
+  const riskLevel = !res.ok ? 'BLOCKED' : fileCount >= 10 || totalLines >= 120 ? 'HIGH' : fileCount >= 4 ? 'MEDIUM' : 'LOW';
+  return {
+    ok: res.ok,
+    language: 'python',
+    canApply: res.ok,
+    riskLevel,
+    blastRadius: {
+      changedFileCount: fileCount,
+      linesAdded: res.linesAdded || 0,
+      linesRemoved: res.linesRemoved || 0,
+    },
+    executedOps: res.executedOps || [],
+    newTypeErrors: res.newTypeErrors || [],
+    metrics: res.metrics,
+    elapsedMs: res.elapsedMs,
+    diff: res.diff,
+    message: res.ok
+      ? `Py-Op Plan SAFE (${riskLevel} risk): ${fileCount} file(s), +${res.linesAdded || 0}/-${res.linesRemoved || 0} lines, 0 syntax errors, est. ${res.metrics?.outputTokenSavingsPct ?? 0}% output token savings.`
+      : res.message,
+  };
+}

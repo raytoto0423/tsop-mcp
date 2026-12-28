@@ -1,0 +1,13 @@
+---
+description: Use TS-Op compiler-backed semantic commands for multi-file TypeScript structural edits instead of raw Search-and-Replace
+globs: ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"]
+alwaysApply: false
+---
+
+# TS-Op Refactoring Rule
+
+- For **multi-file structural TypeScript edits** (symbol renames, interface/type property renames, adding/dropping/reordering parameters across call sites, moving symbols across modules, organizing imports):
+  1. Prefer the `tsop` MCP tools (`tsop_rename`, `tsop_signature`, `tsop_move`, `tsop_apply`) or `tsop apply --dry-run` CLI over manual multi-file text replacement.
+  2. Never introduce `@ts-ignore` or `@ts-nocheck` to silence compiler errors; let TS-Op's atomic `tsc` delta guard verify 0 new diagnostics.
+- For **pure single-function logic edits** (bug fixes, conditional tweaks inside one function body), edit the target file directly without loading the full project symbol map.
+- If an applied refactor produces unintended behavior, run `tsop_undo` / `tsop undo .` to revert cleanly.

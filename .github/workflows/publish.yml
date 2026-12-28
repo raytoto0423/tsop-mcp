@@ -1,0 +1,64 @@
+name: Publish tsop-mcp to npm (OIDC Trusted Publishing)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run npm publish --dry-run instead of publishing"
+        required: false
+        default: "true"
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  verify-and-publish:
+    runs-on: ubuntu-latest
+    environment: npm-release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (24.x for npm 11+ OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Verify npm CLI version (>= 11.5.1 for OIDC)
+        run: npm --version
+
+      - name: Verify tag matches package.json version
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          echo "Tag version: $TAG_VER | package.json version: $PKG_VER"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "ERROR: Git tag v$TAG_VER does not match package.json version $PKG_VER"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci || npm install --no-audit --no-fund
+
+      - name: Run smoke & CLI verification
+        run: |
+          node ./Gemini-tsop-cli.mjs --help
+          node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops "@rename GPT-price.ts price -> totalPrice" --json
+
+      - name: Pack dry-run check
+        run: npm pack --dry-run
+
+      - name: Publish to npm via OIDC Trusted Publishing (with provenance)
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        run: npm publish --provenance --access public
+
+      - name: Dry-run publish (manual dispatch default)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
+        run: npm publish --dry-run --access public
