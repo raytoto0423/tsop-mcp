@@ -133,5 +133,28 @@ t('V2-20 rust parseFnAt keeps const-generic braces in return type (@move)', () =
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+t('Rust rename refuses unresolved receivers without partial writes', () => {
+  const dir = tmp('rs-receiver-');
+  try {
+    const src = 'struct A; struct B; impl A { fn run(&self) {} } impl B { fn run(&self) {} } fn f(a:A,b:B){ a.run(); b.run(); }';
+    w(dir, 'src/lib.rs', src);
+    const rename = () => executeRustTransactionOnDisk(dir, '@rename src/lib.rs A.run -> step', { recordJournal: false });
+    const result = rename();
+    assert.equal(result.ok, false);
+    assert.match(result.message, /unresolved receiver/);
+    assert.equal(r(dir, 'src/lib.rs'), src);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+t('Rust rename scopes self and Self to their impl', () => {
+  const dir = tmp('rs-self-');
+  try {
+    const body = 'fn run(&self) {} fn f(&self){ self.run(); Self::run(self); }';
+    const src = 'struct A; struct B; impl A { '+body+' } impl B { '+body+' }';
+    w(dir, 'src/lib.rs', src);
+    assert.ok(executeRustTransactionOnDisk(dir, '@rename src/lib.rs A.run -> step', { recordJournal: false }).ok);
+    assert.equal(r(dir, 'src/lib.rs'), src.replace(body, body.replaceAll('run','step')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 console.log(fail ? `\n${fail} FAILED, ${pass} passed` : `\nALL ${pass} PASSED`);
 process.exit(fail ? 1 : 0);

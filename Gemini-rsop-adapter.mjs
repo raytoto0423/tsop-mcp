@@ -699,6 +699,13 @@ function applyRsRename(files, op) {
           (ctoks[i - 2]?.text === sym.ownerType || ctoks[i - 2]?.text === 'Self') &&
           (next?.text === '(' || next?.text === '::');
         if (isDotMethodCall || isAssocCall) {
+          if (isDotMethodCall || ctoks[i - 2]?.text === 'Self') {
+            const enclosing = fParsed.symbols.find(s => s.ownerType && s.itemStart <= tok.start && tok.start < s.itemEnd);
+            if (!enclosing || (isDotMethodCall && (ctoks[i - 2]?.text !== 'self' || ctoks[i - 3]?.text === '.'))) {
+              throw new Error('@rename ' + op.symbol + ': unresolved receiver at ' + rel + ':' + tok.line);
+            }
+            if (enclosing.ownerType !== sym.ownerType) continue;
+          }
           edits.push({ start: tok.start, end: tok.end, text: op.newName });
         }
       }
