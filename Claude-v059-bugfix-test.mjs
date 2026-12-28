@@ -91,7 +91,7 @@ t('V4-05 protectedPaths match case-insensitively (Windows/macOS dest paths)', ()
   try {
     w(dir, '.tsoprc.json', JSON.stringify({ protectedPaths: ['src/auth/**'] }));
     w(dir, 'src/auth/login.ts', 'export const origAuth = 1;\n'); w(dir, 'src/hack.ts', 'export const injected = 999;\n');
-    const tx = executeTransactionOnDisk(dir, '@move src/hack.ts injected -> SRC/AUTH/login.ts', { useCache: false });
+    let tx; try { tx = executeTransactionOnDisk(dir, '@move src/hack.ts injected -> SRC/AUTH/login.ts', { useCache: false }); } catch { tx = { ok: false }; } // V7-11: case-collision now rejected up front
     assert.equal(tx.ok, false);
     assert.match(r(dir, 'src/auth/login.ts'), /origAuth/);
     const p = evaluatePolicy({ protectedPaths: ['src/auth/**'] }, { diff: '' }, ['Src/Auth/x.ts']);

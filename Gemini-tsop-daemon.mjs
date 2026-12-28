@@ -271,7 +271,7 @@ export async function startDaemonServer(opts = {}) {
     }
     if (method === 'undo') {
       const undone = undoTransactionOnDisk(targetDir, { txId: params.txId, force: !!params.force });
-      try { enableProjectWatcher(absRoot, { subDir }); } catch { /* best effort */ }
+      try { enableProjectWatcher(absRoot, { subDir: targetSub }); } catch { /* best effort */ }
       return undone;
     }
     if (method === 'history') {

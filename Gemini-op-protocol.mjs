@@ -287,6 +287,7 @@ export class OpProtocolRegistry {
     for (const raw of lines) {
       const t = raw.trim();
       if (inBlock) { cur.lines.push(raw); if (t === '>>>') inBlock = false; continue; }
+      if (!inBlock && /^```/.test(t)) continue; // markdown code fence around ops
       if (t.startsWith('@')) {
         cur = { lines: [raw], lang: this.inferLanguageFromOps(t) };
         if (!cur.lang && /^@organize\b/.test(t)) cur.lang = 'typescript';
@@ -341,9 +342,11 @@ export class OpProtocolRegistry {
   _applyMixed(rootDir, chunks, opts) {
     const t0 = Date.now();
     const groups = [];
+    // Different languages touch disjoint files, so every language's ops run as ONE group (in first-appearance order).
+    // Interleaved TS->Py->TS would otherwise dry-run against stale files and write self-drifting receipts.
     for (const c of chunks) {
-      const last = groups[groups.length - 1];
-      if (last && last.lang === c.lang) last.lines.push(...c.lines);
+      const g = groups.find((x) => x.lang === c.lang);
+      if (g) g.lines.push(...c.lines);
       else groups.push({ lang: c.lang, lines: [...c.lines] });
     }
     const done = [];
@@ -378,7 +381,9 @@ export class OpProtocolRegistry {
     };
     if (opts.writeReceipt || opts.sign) {
       out.receipts = done.map((d) => {
-        const rec = generateReceipt(rootDir, { txId: d.txId, writeFile: true, sign: !!opts.sign, privateKeyPath: opts.privateKeyPath, privateKeyPem: opts.privateKeyPem });
+        let rec;
+        try { rec = generateReceipt(rootDir, { txId: d.txId, writeFile: true, sign: !!opts.sign, privateKeyPath: opts.privateKeyPath, privateKeyPem: opts.privateKeyPem }); }
+        catch (e) { rec = { ok: false, error: e?.message || String(e) }; }
         return { txId: d.txId, ok: !!rec.ok, receiptPath: rec.savedPath || null, signed: !!rec.signed, ...(rec.ok ? {} : { error: rec.error }) };
       });
       if (out.receipts.some((r) => !r.ok || (opts.sign && !r.signed))) {
@@ -409,13 +414,16 @@ export class OpProtocolRegistry {
 
     // Optional one-shot Ed25519 receipt signing & writing
     if (res.ok && res.txId && (opts.writeReceipt || opts.sign)) {
-      const rec = generateReceipt(rootDir, {
-        txId: res.txId,
-        writeFile: true,
-        sign: !!opts.sign,
-        privateKeyPath: opts.privateKeyPath,
-        privateKeyPem: opts.privateKeyPem,
-      });
+      let rec;
+      try {
+        rec = generateReceipt(rootDir, {
+          txId: res.txId,
+          writeFile: true,
+          sign: !!opts.sign,
+          privateKeyPath: opts.privateKeyPath,
+          privateKeyPem: opts.privateKeyPem,
+        });
+      } catch (e) { rec = { ok: false, error: e?.message || String(e) }; }
       res.receipt = rec.ok ? rec.receipt : null;
       res.receiptPath = rec.savedPath || null;
       res.receiptSigned = !!rec.signed;
@@ -687,7 +695,7 @@ export function auditGitPr(rootDir, opts = {}) {
   const coveragePct =
     codeFiles.length === 0 ? 100 : Number(((compliantCount / codeFiles.length) * 100).toFixed(1));
   const revokedOrBadReceipts = (batch.results || []).filter(
-    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID' || r.status === 'COMPILER_CHECK_FAILED'
+    (r) => r.status === 'KEY_REVOKED' || r.status === 'TAMPERED' || r.status === 'INVALID_SIGNATURE' || r.status === 'INVALID_JSON' || r.status === 'INVALID' || r.status === 'COMPILER_CHECK_FAILED' || r.status === 'TYPECHECK_FAILED'
   );
 
   let trustInfo = { keys: [] };

@@ -93,6 +93,15 @@ function expandInlineNewlines(text) {
         lineStart = false;
         continue;
       }
+      if (c === '/' && text[i + 1] === '/' && i > 0 && /[ \t]/.test(text[i - 1])) {
+        // Trailing `// comment` after code: copy verbatim up to the next literal "\\n" / real newline so apostrophes never open a quote.
+        let j = i;
+        while (j < text.length && text[j] !== '\n' && !(text[j] === '\\' && text[j + 1] === 'n')) j++;
+        out += text.slice(i, j);
+        i = j - 1;
+        lineStart = false;
+        continue;
+      }
       if (c === '\n') lineStart = true;
       else if (c !== ' ' && c !== '\t') lineStart = false;
       if (c === '/' && text[i + 1] !== '/' && text[i + 1] !== '*') {
@@ -537,7 +546,7 @@ async function runCli() {
         if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res =
           subCmd === 'plan'
-            ? defaultRegistry.planPolyglot(dir, ops, { language: flags.lang || 'auto', subDir: flags.sub })
+            ? defaultRegistry.planPolyglot(dir, ops, { language: flags.lang || 'auto', subDir: flags.sub, strictCheck: flags['no-strict'] ? false : undefined })
             : defaultRegistry.applyPolyglot(dir, ops, {
                 language: flags.lang || 'auto',
                 subDir: flags.sub,

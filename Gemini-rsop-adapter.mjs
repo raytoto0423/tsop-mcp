@@ -333,17 +333,26 @@ function codeTokensOnly(tokens) {
   return tokens.filter((t) => t.type !== 'comment');
 }
 
-// Accept a direct struct literal binding only in the same straight-line block.
+// Accept a receiver bound by `let [mut] name = Owner { ... };` in the SAME block (nested braces in the literal are fine,
+// a later rebinding or a binding in an outer block is not provable and is refused).
 function localStructReceiver(ts, i, owner) {
   const name = ts[i - 2]?.text;
-  if (!name || !['=', ';', '{', 'return'].includes(ts[i - 3]?.text)) return false;
-  let k = i - 3;
-  while (k >= 0 && !['{', '}', '|', '!', '=>', name].includes(ts[k].text)) k--;
-  if (ts[k]?.text !== '}' || ts[k + 1]?.text !== ';') return false;
-  while (--k >= 0 && !['{', '}'].includes(ts[k].text)) {}
-  return ts[k]?.text === '{' && ts[k - 1]?.text === owner &&
-    ts[k - 2]?.text === '=' && ts[k - 3]?.text === name &&
-    ts[k - 4]?.text === 'let' && [';', '{'].includes(ts[k - 5]?.text);
+  if (!name || ts[i - 1]?.text !== '.' || ts[i - 2]?.type !== 'ident' || ['.', '::'].includes(ts[i - 3]?.text)) return false;
+  let depth = 0;
+  for (let k = i - 3; k >= 0; k--) {
+    const tx = ts[k].text;
+    if (tx === '}') depth++;
+    else if (tx === '{') { if (depth === 0) return false; depth--; }
+    else if (depth === 0 && tx === name && ts[k].type === 'ident') {
+      let l = k - 1;
+      if (ts[l]?.text === 'mut') l--;
+      if (ts[l]?.text !== 'let' || ts[k + 1]?.text !== '=' || ts[k + 2]?.text !== owner || ts[k + 3]?.text !== '{') return false;
+      if (![';', '{', '}'].includes(ts[l - 1]?.text) && l > 0) return false;
+      const close = findMatchingDelim(ts, k + 3, '{', '}');
+      return close !== -1 && close < i && ts[close + 1]?.text === ';';
+    }
+  }
+  return false;
 }
 
 function findMatchingDelim(ctoks, openIdx, openCh, closeCh) {
@@ -547,6 +556,18 @@ export function extractRustSymbols(src) {
         while (j < ctoks.length && ctoks[j].text !== '{' && ctoks[j].text !== ';') j++;
         let endOffset = nameTok.end;
         let nextIdx = j + 1;
+        if (kw === 'const' || kw === 'static' || kw === 'type') {
+          // initializer may contain braces (`Cfg { x: 7 }`); the item ends at the first depth-0 `;`
+          let d0 = 0;
+          let q2 = k + 2;
+          for (; q2 < ctoks.length; q2++) {
+            const tx = ctoks[q2].text;
+            if (tx === '(' || tx === '[' || tx === '{') d0++;
+            else if (tx === ')' || tx === ']' || tx === '}') d0--;
+            else if (tx === ';' && d0 === 0) break;
+          }
+          if (q2 < ctoks.length) { j = q2; }
+        }
         if (ctoks[j]?.text === '{') {
           const close = findMatchingDelim(ctoks, j, '{', '}');
           if (close !== -1) {
@@ -730,9 +751,24 @@ function validateRustIdentifier(name) {
   }
 }
 
+// Crate root file (lib.rs/main.rs), also inside a subdirectory such as `rs/`; module paths are relative to its directory.
+export function crateRootFileOf(files) {
+  const keys = Object.keys(files).map(normRsRel);
+  for (const c of ['src/lib.rs', 'lib.rs', 'src/main.rs', 'main.rs']) if (keys.includes(c)) return c;
+  const roots = keys.filter((k) => /(^|\/)(lib|main)\.rs$/.test(k)).sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  return roots[0] || null;
+}
+let CRATE_DIR = '';
+function setCrateDir(files) {
+  const r = crateRootFileOf(files);
+  CRATE_DIR = r ? r.replace(/[^/]*$/, '') : '';
+}
+
 function fileToModulePath(relPath) {
   // e.g. "src/pricing.rs" -> "pricing", "pricing.rs" -> "pricing", "src/math/tax.rs" -> "math::tax"
-  let p = relPath.replace(/\\/g, '/').replace(/^src\//, '').replace(/\.rs$/, '');
+  let p = relPath.replace(/\\/g, '/');
+  if (CRATE_DIR && p.startsWith(CRATE_DIR)) p = p.slice(CRATE_DIR.length); else p = p.replace(/^src\//, '');
+  p = p.replace(/\.rs$/, '');
   if (p.endsWith('/mod')) p = p.slice(0, -4);
   return p.split('/').filter(Boolean).join('::');
 }
@@ -788,7 +824,7 @@ function useBindingsOf(content) {
         return p + 1;
       }
       if (t.text === '*') { out.globs.push(path.join('::')); return p + 1; }
-      if (t.type === 'ident') {
+      if (t.type === 'ident' || t.text === 'crate' || t.text === 'self' || t.text === 'super') {
         if (ct[p + 1]?.text === '::') { path.push(t.text); p += 2; continue; }
         let name = t.text;
         let full = [...path, t.text];
@@ -880,6 +916,58 @@ function implRangesOf(ctoks) {
   return out;
 }
 
+// Inline `mod name { ... }` bodies: [{start,end,name,declares:Set of type names declared directly or deeper inside}]
+function inlineModRangesOf(ctoks) {
+  const out = [];
+  for (let k = 0; k < ctoks.length; k++) {
+    if (ctoks[k].text !== 'mod' || ctoks[k + 1]?.type !== 'ident' || ctoks[k + 2]?.text !== '{') continue;
+    const close = findMatchingDelim(ctoks, k + 2, '{', '}');
+    if (close === -1) continue;
+    const declares = new Set();
+    for (let q = k + 3; q < close; q++) {
+      if (['struct', 'enum', 'union', 'trait', 'type'].includes(ctoks[q].text) && ctoks[q + 1]?.type === 'ident') declares.add(ctoks[q + 1].text);
+    }
+    out.push({ start: ctoks[k + 2].start, end: ctoks[close].end, name: ctoks[k + 1].text, declares });
+  }
+  return out;
+}
+
+// `fn` items with parameter-list and body ranges (token indexes), for local-shadowing checks.
+function fnRangesOf(ctoks) {
+  const out = [];
+  for (let k = 0; k < ctoks.length; k++) {
+    if (ctoks[k].text !== 'fn' || ctoks[k + 1]?.type !== 'ident') continue;
+    let j = k + 2;
+    if (ctoks[j]?.text === '<') j = skipGenerics(ctoks, j);
+    if (ctoks[j]?.text !== '(') continue;
+    const pc = findMatchingDelim(ctoks, j, '(', ')');
+    if (pc === -1) continue;
+    let b = pc + 1;
+    while (b < ctoks.length && ctoks[b].text !== '{' && ctoks[b].text !== ';') b++;
+    const end = ctoks[b]?.text === '{' ? findMatchingDelim(ctoks, b, '{', '}') : b;
+    if (end === -1) continue;
+    out.push({ start: k, parenOpen: j, parenClose: pc, end });
+  }
+  return out;
+}
+
+// Is the bare name at ctoks[i] bound by a local (let / pattern / closure param / fn param) earlier in its enclosing fn?
+function shadowedLocally(ctoks, fnRanges, i) {
+  let best = null;
+  for (const f of fnRanges) if (f.start < i && i <= f.end && (!best || f.start > best.start)) best = f;
+  if (!best) return false;
+  const name = ctoks[i].text;
+  for (let j = best.start + 2; j < i; j++) {
+    const t = ctoks[j];
+    if (t.type !== 'ident' || t.text !== name) continue;
+    const pv = ctoks[j - 1]?.text;
+    if (pv === '.' || pv === '::' || pv === 'fn' || ctoks[j + 1]?.text === '!') continue;
+    if (pv === 'let' || pv === 'mut' || pv === 'ref' || inPatternContext(ctoks, j)) return true;
+    if (j > best.parenOpen && j < best.parenClose && ctoks[j + 1]?.text === ':') return true;
+  }
+  return false;
+}
+
 function innermostImpl(ranges, pos) {
   let best = null;
   for (const r of ranges) {
@@ -955,7 +1043,13 @@ function declaresOwnType(content, ownerType) {
   return extractRustSymbols(content).symbols.some((s2) => s2.ownerType === ownerType || s2.name === ownerType);
 }
 
+// Code tokens with raw identifiers (`r#foo`) normalised to their plain name so they compare equal to `foo`.
+function codeToks(content) {
+  return codeTokensOnly(tokenizeRust(content)).map((t) => (t.type === 'ident' && t.text.startsWith('r#') ? { ...t, text: t.text.slice(2) } : t));
+}
+
 function applyRsRename(files, op) {
+  setCrateDir(files);
   const src = files[op.file];
   if (src === undefined) throw new Error(`Rust file not found: ${op.file}`);
   validateRustIdentifier(op.newName);
@@ -972,7 +1066,7 @@ function applyRsRename(files, op) {
   const targetShort = sym.shortName;
 
   for (const [rel, content] of Object.entries(nextFiles)) {
-    const ctoks = codeTokensOnly(tokenizeRust(content));
+    const ctoks = codeToks(content);
     const edits = [];
 
     if (sym.ownerType) {
@@ -983,9 +1077,12 @@ function applyRsRename(files, op) {
         edits.push({ start: defSym.nameToken.start, end: defSym.nameToken.end, text: op.newName });
       }
       const ownerAliases = rel === op.file ? new Set() : aliasesFromModule(ctoks, fileToModulePath(op.file), sym.ownerType, rel);
+      // An inline `mod` that declares its own same-named type owns its calls: they never resolve to the target.
+      const shadowMods = inlineModRangesOf(ctoks).filter((m) => m.declares.has(sym.ownerType));
       for (let i = 0; i < ctoks.length; i++) {
         const tok = ctoks[i];
         if (tok.type !== 'ident' || tok.text !== targetShort) continue;
+        if (shadowMods.some((m) => m.start <= tok.start && tok.start < m.end)) continue;
         if (defSym && tok.start === defSym.nameToken.start) continue;
         const prev = ctoks[i - 1];
         const next = ctoks[i + 1];
@@ -1039,6 +1136,16 @@ function applyRsRename(files, op) {
       const isDefFile = rel === op.file;
       let imported = false;
       const handled = new Set();
+      const inlineMods = isDefFile ? inlineModRangesOf(ctoks) : [];
+      const implTraitRanges = implRangesOf(ctoks);
+      for (let k = 0; k < ctoks.length; k++) {
+        if (ctoks[k].text === 'trait' && ctoks[k + 1]?.type === 'ident') {
+          let j = k + 2;
+          while (j < ctoks.length && ctoks[j].text !== '{' && ctoks[j].text !== ';') j++;
+          const c = ctoks[j]?.text === '{' ? findMatchingDelim(ctoks, j, '{', '}') : -1;
+          if (c !== -1) implTraitRanges.push({ start: ctoks[j].start, end: ctoks[c].end });
+        }
+      }
       const bareShadow = (i) => {
         const pv = ctoks[i - 1]?.text;
         const nx = ctoks[i + 1]?.text;
@@ -1074,9 +1181,14 @@ function applyRsRename(files, op) {
         if (tok.type !== 'ident' || tok.text !== targetShort || handled.has(i)) continue;
         const prev = ctoks[i - 1];
         if (prev?.text === '.') continue; // struct fields / methods with the same name
+        const modsAround = inlineMods.filter((m) => m.start <= tok.start && tok.start < m.end);
+        if (prev?.text === 'fn' && tok.start !== sym.nameToken?.start && (modsAround.length || implTraitRanges.some((r2) => r2.start <= tok.start && tok.start < r2.end))) continue; // method / inner-module fn with the same name
+        if (modsAround.length && !(prev?.text === '::' && ctoks[i - 2]?.text === 'super' && modsAround.length === 1)) {
+          if (prev?.text !== '::') continue; // bare name inside an inline module resolves in that module, not to the target
+        }
         if (ctoks[i + 1]?.text === '!' || (prev?.text === '!' && ctoks[i - 2]?.text === 'macro_rules')) continue; // macro namespace
         if (prev?.text === '::') {
-          if (isDefFile ? (ctoks[i - 2]?.text === 'self' || ctoks[i - 2]?.text === 'crate' || (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) : (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) {
+          if (isDefFile ? ((ctoks[i - 2]?.text === 'super' && modsAround.length === 1) || (!modsAround.length && ctoks[i - 2]?.text === 'self') || (!modsAround.length && ctoks[i - 2]?.text === 'crate') || ctoks[i - 2]?.text === 'crate' || (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) : (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) {
             edits.push({ start: tok.start, end: tok.end, text: op.newName });
           }
           continue;
@@ -1110,6 +1222,7 @@ function applyRsRename(files, op) {
 }
 
 function applyRsAddParam(files, op) {
+  setCrateDir(files);
   const src = files[op.file];
   if (src === undefined) throw new Error(`Rust file not found: ${op.file}`);
   const parsed = extractRustSymbols(src);
@@ -1120,15 +1233,14 @@ function applyRsAddParam(files, op) {
   {
     const pt = tokenizeRust(op.paramDecl).filter((t) => t.type !== 'comment');
     const pnames = [];
-    let depth = 0, atStart = true;
+    let depth = 0, inPat = true;
     for (let q = 0; q < pt.length; q++) {
       const tx = pt[q].text;
-      if ('([{<'.includes(tx) && tx.length === 1) depth++;
-      else if (')]}>'.includes(tx) && tx.length === 1) depth--;
-      if (tx === ',' && depth === 0) { atStart = true; continue; }
-      if (depth === 0 && atStart && pt[q].type === 'ident' && !['mut', 'ref'].includes(tx)) { pnames.push(tx); atStart = false; }
-      else if (depth === 0 && atStart && tx === '&') continue;
-      else if (atStart && tx !== 'mut' && tx !== 'ref') atStart = false;
+      if (tx === ',' && depth === 0) { inPat = true; continue; }
+      if (inPat && tx === ':' && depth === 0) { inPat = false; continue; }
+      if (inPat && pt[q].type === 'ident' && !['mut', 'ref', 'self', '_'].includes(tx) && !['(', '{', '::'].includes(pt[q + 1]?.text) && pt[q - 1]?.text !== '::') pnames.push(tx);
+      if (tx.length === 1 && '([{<'.includes(tx)) depth++;
+      else if (tx.length === 1 && ')]}>'.includes(tx)) depth--;
     }
     const bodyToks = codeTokensOnly(tokenizeRust(src.slice(sym.itemStart, sym.itemEnd)));
     for (const pn of pnames) {
@@ -1139,11 +1251,12 @@ function applyRsAddParam(files, op) {
   }
   const nextFiles = { ...files };
   // 1. Update function signature in declaring file
-  const existingParams = sym.paramsText.trim();
+  const paramCode = codeTokensOnly(tokenizeRust(sym.paramsText));
+  const existingParams = paramCode.length ? 'x' : '';
   const insertText =
     existingParams.length === 0
       ? op.paramDecl
-      : existingParams.endsWith(',')
+      : paramCode[paramCode.length - 1].text === ','
       ? ` ${op.paramDecl}`
       : `, ${op.paramDecl}`;
   const defEdits = [{ start: sym.parenCloseOffset, end: sym.parenCloseOffset, text: insertText }];
@@ -1164,7 +1277,7 @@ function applyRsAddParam(files, op) {
   for (const [rel, content] of Object.entries(nextFiles)) {
     const edits = rel === op.file ? [...defEdits] : [];
     if (propagate) {
-      const ctoks = codeTokensOnly(tokenizeRust(content));
+      const ctoks = codeToks(content);
       const isDefFile = rel === op.file;
       // Does this file import the target function by name (`use crate::a::calc;` / `use a::*;`)?
       let imported = false;
@@ -1184,6 +1297,7 @@ function applyRsAddParam(files, op) {
         }
       }
       const implRanges = sym.ownerType ? implRangesOf(ctoks) : [];
+      const fnRanges = sym.ownerType ? [] : fnRangesOf(ctoks);
       const ownerAliases = sym.ownerType && !isDefFile ? aliasesFromModule(ctoks, modPath, sym.ownerType, rel) : new Set();
       for (let i = 0; i < ctoks.length; i++) {
         const tok = ctoks[i];
@@ -1224,6 +1338,8 @@ function applyRsAddParam(files, op) {
             if (!(ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel)) && !(isDefFile && (ctoks[i - 2]?.text === 'self' || ctoks[i - 2]?.text === 'crate'))) continue;
           } else if (!(isDefFile || imported)) {
             continue;
+          } else if (shadowedLocally(ctoks, fnRanges, i)) {
+            continue; // a local binding (closure, let, parameter) named like the function shadows it here
           }
         }
 
@@ -1236,11 +1352,10 @@ function applyRsAddParam(files, op) {
         const closeIdx = findMatchingDelim(ctoks, pIdx, '(', ')');
         if (closeIdx === -1) continue;
 
-        const innerArgs = content.slice(ctoks[pIdx].end, ctoks[closeIdx].start).trim();
         const argInsert =
-          innerArgs.length === 0
+          closeIdx === pIdx + 1
             ? op.callArg
-            : innerArgs.endsWith(',')
+            : ctoks[closeIdx - 1].text === ','
             ? ` ${op.callArg}`
             : `, ${op.callArg}`;
         edits.push({
@@ -1273,6 +1388,7 @@ export function assertSafeRustTarget(rel) {
 }
 
 function applyRsMove(files, op) {
+  setCrateDir(files);
   if (op.fromFile === op.toFile) {
     throw new Error('@move source and destination are identical: ' + op.fromFile);
   }
@@ -1455,7 +1571,7 @@ function applyRsMove(files, op) {
     const declaredP = pt.some((t, q) => t.text === 'mod' && pt[q + 1]?.text === toModLeaf && pt[q + 2]?.text === ';');
     if (!declaredP) nextFiles[parentFile] = insertTopDecl(nextFiles[parentFile], 'pub mod ' + toModLeaf + ';');
   } else if (isNewFile && toModLeaf) {
-    const rootCandidates = ['src/lib.rs', 'lib.rs', 'src/main.rs', 'main.rs'];
+    const rootCandidates = [crateRootFileOf(nextFiles)].filter(Boolean);
     for (const rootFile of rootCandidates) {
       if (rootFile in nextFiles) {
         const modDecl = 'pub mod ' + toModLeaf + ';';
@@ -1525,9 +1641,7 @@ export function runRustCompileCheck(files, opts = {}) {
       compilerLabel = tc.cargoVersion || 'cargo';
     } else {
       // Fast direct rustc metadata check (no binary linking needed!)
-      const entry =
-        ['src/lib.rs', 'lib.rs', 'src/main.rs', 'main.rs'].find((f) => f in files) ||
-        Object.keys(files).sort()[0];
+      const entry = crateRootFileOf(files) || Object.keys(files).sort()[0];
       if (!entry) {
         return { ok: true, errorCount: 0, errors: [], compiler: tc.rustcVersion };
       }
@@ -1630,7 +1744,10 @@ export function buildRustSymbolMap(rootDir, opts = {}) {
 }
 
 export function executeRustTransactionOnDisk(rootDir, opsText, opts = {}) {
-  const { subDir, dryRun = false, strictCheck = true, recordJournal = true } = opts;
+  const { subDir, dryRun = false, recordJournal = true } = opts;
+  // .tsoprc.json `strictCheck:false` applies when the caller does not pass strictCheck explicitly.
+  let strictCheck = opts.strictCheck;
+  if (strictCheck === undefined) { try { strictCheck = loadPolicy(resolve(rootDir)).strictCheck !== false; } catch { strictCheck = true; } }
   const t0 = Date.now();
   const proj = loadRustProjectFromDisk(rootDir, { subDir });
   const policy = loadPolicy(proj.absRoot);

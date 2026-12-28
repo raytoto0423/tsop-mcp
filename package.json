@@ -72,7 +72,7 @@
     "cli": "node ./Gemini-tsop-cli.mjs",
     "demo": "node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json",
     "test:mcp": "node ./Gemini-mcp-tools-test.mjs",
-    "test:bugfix": "node ./Claude-v055-bugfix-test.mjs && node ./Claude-v056-bugfix-test.mjs && node ./Claude-v057-bugfix-test.mjs && node ./Claude-v058-bugfix-test.mjs && node ./Claude-v059-bugfix-test.mjs && node ./Claude-v059-py-test.mjs && node ./Claude-v059-rs-test.mjs && node ./Claude-v060-ts-test.mjs && node ./Claude-v060-py-test.mjs && node ./Claude-v060-rs-test.mjs && node ./Claude-v061-rs-test.mjs && node ./Claude-v060-surface-test.mjs && node ./Claude-v061-py-test.mjs && node ./Claude-v061-ts-test.mjs",
+    "test:bugfix": "node ./Claude-v055-bugfix-test.mjs && node ./Claude-v056-bugfix-test.mjs && node ./Claude-v057-bugfix-test.mjs && node ./Claude-v058-bugfix-test.mjs && node ./Claude-v059-bugfix-test.mjs && node ./Claude-v059-py-test.mjs && node ./Claude-v059-rs-test.mjs && node ./Claude-v060-ts-test.mjs && node ./Claude-v060-py-test.mjs && node ./Claude-v060-rs-test.mjs && node ./Claude-v061-rs-test.mjs && node ./Claude-v060-surface-test.mjs && node ./Claude-v061-py-test.mjs && node ./Claude-v061-ts-test.mjs && node ./Claude-v062-surface-test.mjs && node ./Claude-v062-ts-test.mjs && node ./Claude-v062-py-test.mjs && node ./Claude-v062-rs-test.mjs",
     "bench:schema": "node ./Gemini-mcp-schema-bench.mjs --max-tokens 3500",
     "test:smoke": "node ./Gemini-tsop-cli.mjs --version && node ./Gemini-tsop-cli.mjs --help && node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops \"@rename GPT-price.ts price -> totalPrice\" --json"
   },

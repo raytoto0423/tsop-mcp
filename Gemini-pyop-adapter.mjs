@@ -176,7 +176,10 @@ export function buildPythonSymbolMap(rootDir, opts = {}) {
 }
 
 export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
-  const { subDir, dryRun = false, strictCheck = true, recordJournal = true } = opts;
+  const { subDir, dryRun = false, recordJournal = true } = opts;
+  // .tsoprc.json `strictCheck:false` applies when the caller does not pass strictCheck explicitly.
+  let strictCheck = opts.strictCheck;
+  if (strictCheck === undefined) { try { strictCheck = loadPolicy(resolve(rootDir)).strictCheck !== false; } catch { strictCheck = true; } }
   const t0 = Date.now();
   const proj = loadPythonProjectFromDisk(rootDir, { subDir });
   const parsedOps = parsePyOps(opsText);

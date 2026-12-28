@@ -215,23 +215,46 @@ function addedTextHasAnyKeyword(text) {
   try {
     // Added diff lines are fragments (e.g. a class member without its class). Try several wrappers and
     // walk the one with the fewest syntax errors so `private m(x: (any))` is still parsed as a type.
-    const contexts = [text, `class __W {\n${text}\n}`, `interface __W {\n${text}\n}`, `const __o = {\n${text}\n};`, `function __f() {\n${text}\n}`];
-    let best = null;
-    for (const src of contexts) {
+    const contexts = [text, `class __W {\n${text}\n}`, `interface __W {\n${text}\n}`, `const __o = {\n${text}\n};`, `function __f() {\n${text}\n}`,
+      `type __W = [\n${text}\n];`, `type __W = (\n${text}\n);`, `type __W = __G<\n${text}\n>;`, `function __f(\n${text}\n) {}`, `type __W =\n${text}\n;`];
+    // Evaluate every wrapper with the minimal parse-error count; a fragment may be valid under several readings
+    // (e.g. a lone `any` line is a class property name AND a tuple element type) so any reading with a keyword hit counts.
+    const parsed = contexts.map((src) => {
       const sf = ts.createSourceFile('policy-added.ts', src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-      const errs = (sf.parseDiagnostics || []).length;
-      if (!best || errs < best.errs) best = { sf, errs };
-      if (errs === 0) break;
+      return { sf, errs: (sf.parseDiagnostics || []).length };
+    });
+    const min = Math.min(...parsed.map((c) => c.errs));
+    for (const c of parsed) {
+      if (c.errs !== min) continue;
+      let hit = false;
+      const walk = (n) => {
+        if (hit) return;
+        if (n.kind === ts.SyntaxKind.AnyKeyword) { hit = true; return; }
+        ts.forEachChild(n, walk);
+      };
+      walk(c.sf);
+      if (hit) return true;
     }
-    let hit = false;
-    const walk = (n) => {
-      if (hit) return;
-      if (n.kind === ts.SyntaxKind.AnyKeyword) { hit = true; return; }
-      ts.forEachChild(n, walk);
-    };
-    walk(best.sf);
-    return hit;
+    return false;
   } catch { return false; }
+}
+
+// Keep only comment text (everything else blanked, newlines preserved) so @ts-ignore in strings is not flagged.
+function keepOnlyComments(text) {
+  try {
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, text);
+    let out = '';
+    let pos = 0;
+    for (let t = scanner.scan(); t !== ts.SyntaxKind.EndOfFileToken; t = scanner.scan()) {
+      const start = scanner.getTokenPos ? scanner.getTokenPos() : scanner.getTokenStart();
+      const end = scanner.getTextPos ? scanner.getTextPos() : scanner.getTokenEnd();
+      out += text.slice(pos, start).replace(/[^\n]/g, ' ');
+      const chunk = text.slice(start, end);
+      out += (t === ts.SyntaxKind.SingleLineCommentTrivia || t === ts.SyntaxKind.MultiLineCommentTrivia) ? chunk : chunk.replace(/[^\n]/g, ' ');
+      pos = end;
+    }
+    return out + text.slice(pos).replace(/[^\n]/g, ' ');
+  } catch { return null; }
 }
 
 // Blank out comments, string and template literals (keeps newlines) so text heuristics ignore them.
@@ -281,10 +304,12 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
     const anyAstHit = policy.forbidExplicitAny && addedTextHasAnyKeyword(addedLines.join('\n'));
     if (anyAstHit) violations.push('Policy forbidExplicitAny blocked added code: explicit `any` type keyword found.');
     const strippedLines = stripCommentsAndStrings(addedLines.join('\n')).split('\n');
+    const commentOnly = keepOnlyComments(addedLines.join('\n'));
+    const commentLines = commentOnly == null ? null : commentOnly.split('\n');
     for (let li = 0; li < addedLines.length; li++) {
       const line = addedLines[li];
       const code = strippedLines[li] ?? line;
-      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(line)) {
+      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(commentLines ? (commentLines[li] ?? '') : line)) {
         violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
       }
       if (policy.forbidExplicitAny && !anyAstHit && /(:\s*\(*\s*any\b|\(\s*any\s*\)|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(code)) {
@@ -1450,7 +1475,7 @@ const TS_IDENT_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d]*$/u;
 
 export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {}, session = null) {
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
-  if (!TS_IDENT_RE.test(newName)) throw new Error(`Invalid identifier: ${newName}`);
+  if (!TS_IDENT_RE.test(newName.startsWith('#') ? newName.slice(1) : newName)) throw new Error(`Invalid identifier: ${newName}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
   const service = s.service;
@@ -1471,6 +1496,8 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
   }
   const idNode = findDeclIdentifier(sf, symbolName);
   if (!idNode) throw new Error(`Symbol not found: ${symbolName} in ${relFile}`);
+  // ES private fields (`#x`) keep their `#`: renaming to a plain name would silently make them public.
+  if (ts.isPrivateIdentifier(idNode) && !newName.startsWith('#')) newName = '#' + newName;
 
   const editsByFile = new Map();
   const seenEdits = new Set();
@@ -1671,6 +1698,20 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
       if (bodyUsesArguments(fn)) throw new Error(`@addparam cannot safely add a call argument: ${funcName} reads \`arguments\` (arguments.length / indexing would change). Use call:_ or rewrite the function first.`);
     }
   }
+  // Overloaded function: appending the new parameter at the end of an overload that has fewer parameters than the
+  // implementation would line it up against a different implementation parameter (TS2394) — refuse instead of guessing.
+  {
+    const implD = decls.find((d) => d.body);
+    if (implD && decls.length > 1) {
+      const implCount = realParams(implD).filter((q) => !q.dotDotDotToken).length;
+      for (const d of decls) {
+        if (d.body) continue;
+        if (realParams(d).filter((q) => !q.dotDotDotToken).length < implCount) {
+          throw new Error(`@addparam cannot safely add a parameter to ${funcName}: an overload signature has fewer parameters than the implementation, so the new parameter would not line up with the implementation signature. Add it to each overload and the implementation by hand (@replace) instead.`);
+        }
+      }
+    }
+  }
   // Overload signatures / ambient declarations cannot carry an initializer (TS2371): make the parameter optional instead.
   let sigParamDecl = paramDecl;
   {
@@ -1761,7 +1802,15 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
               throw new Error(`Cannot safely add an argument at ${rRel}:${lc.line + 1}: spread of a non-tuple value hides the argument count. Rewrite the call without spread, then retry.`);
             }
           }
-          const pad = Math.max(0, oldParamCount - effective);
+          let sigParamCount = oldParamCount;
+          if (decls.length > 1) {
+            // Overloaded: pad only up to the parameter count of the overload this call actually resolves to.
+            try {
+              const rd = checker.getResolvedSignature(callNode)?.declaration;
+              if (rd && decls.includes(rd)) sigParamCount = realParams(rd).filter((p) => !p.dotDotDotToken).length;
+            } catch { /* fall back to the implementation count */ }
+          }
+          const pad = Math.max(0, sigParamCount - effective);
           const fill = pad ? Array(pad).fill('void 0').join(', ') : '';
           const callText = fill ? `${fill}, ${defaultCallArg}` : defaultCallArg;
           if (!callNode.arguments) {
@@ -1881,6 +1930,17 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
       const args = callNode.arguments;
       if (args.slice(0, paramIdx + 1).some((x) => ts.isSpreadElement(x))) throw new Error(`@dropparam cannot safely drop with a spread argument in ${rRel}`);
       if (paramIdx >= args.length) continue;
+      if (realParams(impl)[paramIdx].dotDotDotToken) {
+        // Dropping a rest parameter: every trailing argument from paramIdx on was consumed by it.
+        const tail = args.slice(paramIdx);
+        for (const t of tail) {
+          if (ts.isSpreadElement(t) || hasEffect(t) || mayRunUserCode(t) || hasHiddenEvaluation(t)) throw new Error(`@dropparam cannot drop: an argument consumed by rest parameter ${paramName} may have side effects (call, getter, spread) at a call in ${rRel}. Hoist it into a variable first.`);
+        }
+        const lastT = tail[tail.length - 1];
+        if (paramIdx === 0) addEdit(rRel, args[0].getStart(rSf), args.hasTrailingComma ? args.end : lastT.getEnd(), '');
+        else addEdit(rRel, args[paramIdx - 1].getEnd(), lastT.getEnd(), '');
+        continue;
+      }
       const a = args[paramIdx];
       if (hasEffect(a) || mayRunUserCode(a) || hasHiddenEvaluation(a)) throw new Error(`@dropparam cannot drop: the argument may have side effects (call, getter, coercion) at a call in ${rRel}. Hoist it into a variable first.`);
       if (args.length === 1) {
@@ -2043,7 +2103,7 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
                 // any write position, including destructuring assignment targets and for-in/of heads
                 let c = n;
                 let p = n.parent;
-                while (p && (ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p) || ts.isParenthesizedExpression(p) || (ts.isPropertyAssignment(p) && p.initializer === c) || ts.isShorthandPropertyAssignment(p) || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.left === c && false))) {
+                while (p && (ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p) || ts.isParenthesizedExpression(p) || (ts.isPropertyAssignment(p) && p.initializer === c) || ts.isShorthandPropertyAssignment(p) || ts.isAsExpression(p) || ts.isNonNullExpression(p) || ts.isTypeAssertionExpression(p) || ts.isSatisfiesExpression(p) || (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.left === c && false))) {
                   c = p;
                   p = p.parent;
                 }
@@ -2304,6 +2364,11 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   if (toRel.split('/').some((seg) => { const l = seg.toLowerCase().replace(/[. ]+$/, ''); return seg === '..' || l === '.git' || l === '.tsop' || l === 'node_modules'; })) {
     throw new Error(`@move destination "${toRel}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
   }
+  for (const k of Object.keys(filesMap)) {
+    if (k !== toRel && k.toLowerCase() === toRel.toLowerCase()) {
+      throw new Error(`@move destination "${toRel}" collides with existing file "${k}" differing only by letter case (silent overwrite on case-insensitive filesystems).`);
+    }
+  }
   const fromSrc = filesMap[fromRel];
   const fromSf = ts.createSourceFile(fromRel, fromSrc, ts.ScriptTarget.ESNext, true);
 
@@ -2488,10 +2553,13 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   }
 
   for (const helperName of helpersToExportInFrom) {
-    const st = fromDecls.get(helperName);
-    const hasExport = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-    if (!hasExport) {
-      addEdit(fromRel, st.getStart(fromSf), st.getStart(fromSf), 'export ');
+    const st0 = fromDecls.get(helperName);
+    const group = ts.isFunctionDeclaration(st0) ? fromSf.statements.filter((o) => ts.isFunctionDeclaration(o) && o.name?.text === helperName) : [st0];
+    for (const st of group) {
+      const hasExport = st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (!hasExport) {
+        addEdit(fromRel, st.getStart(fromSf), st.getStart(fromSf), 'export ');
+      }
     }
   }
 
@@ -2518,18 +2586,18 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     const vpTo = ts.isStringLiteral(st.moduleSpecifier)
       ? (st.moduleSpecifier.text.startsWith('.') ? resolveAnySpecVPath(toVPath(toRel), st.moduleSpecifier.text, vfsLookup, extraOpts) || st.moduleSpecifier.text : st.moduleSpecifier.text)
       : null;
-    const note = (n, typeOnly) => { boundInTo.add(n); boundInfo.set(n, { vp: vpTo, typeOnly: !!typeOnly }); };
-    if (ic.name) note(ic.name.text, ic.isTypeOnly);
+    const note = (n, typeOnly, imp) => { boundInTo.add(n); boundInfo.set(n, { vp: vpTo, typeOnly: !!typeOnly, imp }); };
+    if (ic.name) note(ic.name.text, ic.isTypeOnly, 'default');
     if (ic.namedBindings) {
-      if (ts.isNamespaceImport(ic.namedBindings)) note(ic.namedBindings.name.text, ic.isTypeOnly);
-      else for (const el of ic.namedBindings.elements) note(el.name.text, ic.isTypeOnly || el.isTypeOnly);
+      if (ts.isNamespaceImport(ic.namedBindings)) note(ic.namedBindings.name.text, ic.isTypeOnly, '*');
+      else for (const el of ic.namedBindings.elements) note(el.name.text, ic.isTypeOnly || el.isTypeOnly, (el.propertyName || el.name).text);
     }
   }
   for (const dn of existingToDeclared.keys()) {
     if (movedRefs.has(dn) && fromImports.has(dn) && !importedFromDest.has(dn)) {
       throw new Error(`@move conflict: ${toRel} already declares ${dn}, which the moved code imports from another module`);
     }
-    if (movedRefs.has(dn) && movedFreeNames.has(dn)) {
+    if (movedRefs.has(dn) && movedFreeNames.has(dn) && !importedFromDest.has(dn)) {
       throw new Error(`@move conflict: ${toRel} already declares "${dn}", which the moved code references from ${fromRel} (global or helper). Moving would silently rebind it.`);
     }
   }
@@ -2565,7 +2633,9 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
       }
     }
   }
-  if (helpersToExportInFrom.size && cycleReach) {
+  const fromVpForCycle = toVPath(fromRel);
+  const destFromNames = new Set([...boundInfo.entries()].filter(([, v]) => v.vp === fromVpForCycle).map(([k]) => k));
+  if ((helpersToExportInFrom.size && cycleReach) || (destFromNames.size && fromStillUsesMoved)) {
     const evalTimeRefs = (nodes, names) => {
       const hit = new Set();
       const visit = (n) => {
@@ -2595,16 +2665,17 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     }
     const originEval = evalTimeRefs(remainingStmts.filter((st) => !ts.isFunctionDeclaration(st)), taintedNames);
     const movedEval = evalTimeRefs(movedStmts.filter((st) => !ts.isFunctionDeclaration(st)), helpersToExportInFrom);
-    if (originEval.size || movedEval.size) {
-      throw new Error(`@move cannot safely move ${symbolName}: it would create a circular import between ${fromRel} and ${toRel} that is evaluated at module load time (${[...originEval, ...movedEval].join(', ')}). Move the shared helpers first or break the cycle.`);
+    const destEval = toSf && destFromNames.size ? evalTimeRefs(toSf.statements.filter((st) => !ts.isFunctionDeclaration(st) && !ts.isImportDeclaration(st)), destFromNames) : new Set();
+    if (originEval.size || movedEval.size || destEval.size) {
+      throw new Error(`@move cannot safely move ${symbolName}: it would create a circular import between ${fromRel} and ${toRel} that is evaluated at module load time (${[...originEval, ...movedEval, ...destEval].join(', ')}). Move the shared helpers first or break the cycle.`);
     }
   }
-  const checkBoundConflict = (name, lineSpec, lineTypeOnly) => {
+  const checkBoundConflict = (name, lineSpec, lineTypeOnly, lineImp) => {
     const info = boundInfo.get(name);
     if (!info) return;
     const lineVp = lineSpec.startsWith('.') ? resolveAnySpecVPath(toVPath(toRel), lineSpec, vfsLookup, extraOpts) || lineSpec : lineSpec;
-    if (info.vp !== lineVp) {
-      throw new Error(`@move conflict: ${toRel} already imports "${name}" from a different module than the moved code needs`);
+    if (info.vp !== lineVp || (lineImp && info.imp && info.imp !== lineImp)) {
+      throw new Error(`@move conflict: ${toRel} already imports "${name}" from a different module or under a different imported name than the moved code needs`);
     }
     if (info.typeOnly && !lineTypeOnly) {
       throw new Error(`@move conflict: ${toRel} imports "${name}" as type-only but the moved code needs it as a value`);
@@ -2618,10 +2689,10 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     const ic = ist && ts.isImportDeclaration(ist) ? ist.importClause : null;
     if (ic && ts.isStringLiteral(ist.moduleSpecifier)) {
       const q0 = ist.moduleSpecifier.text;
-      if (ic.name) checkBoundConflict(ic.name.text, q0, ic.isTypeOnly);
+      if (ic.name) checkBoundConflict(ic.name.text, q0, ic.isTypeOnly, 'default');
       if (ic.namedBindings) {
-        if (ts.isNamespaceImport(ic.namedBindings)) checkBoundConflict(ic.namedBindings.name.text, q0, ic.isTypeOnly);
-        else for (const el of ic.namedBindings.elements) checkBoundConflict(el.name.text, q0, ic.isTypeOnly || el.isTypeOnly);
+        if (ts.isNamespaceImport(ic.namedBindings)) checkBoundConflict(ic.namedBindings.name.text, q0, ic.isTypeOnly, '*');
+        else for (const el of ic.namedBindings.elements) checkBoundConflict(el.name.text, q0, ic.isTypeOnly || el.isTypeOnly, (el.propertyName || el.name).text);
       }
     }
     if (ic && ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
@@ -2887,6 +2958,14 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
         }
       }
       if (start >= 0) break;
+    } else if (memberName && (ts.isInterfaceDeclaration(st) || ts.isEnumDeclaration(st)) && st.name.text === topName) {
+      const same = st.members.filter((x) => x.name && getMemberNameText(x.name, sf) === memberName);
+      if (same.length > 1) throw new Error(`@replace cannot safely replace ${symbolName}: ${same.length} members share this name (overloads). Replace the whole ${ts.isEnumDeclaration(st) ? 'enum' : 'interface'} instead.`);
+      if (same.length === 1) {
+        start = same[0].getStart(sf);
+        end = same[0].getEnd();
+        break;
+      }
     } else if (
       !memberName &&
       (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st)) &&
@@ -2920,15 +2999,23 @@ function parseAddParamLine(line) {
   if (!head) return null;
   const open = head[0].length - 1;
   let depth = 0, q = null, end = -1;
+  const tplSt = []; // '`' (inside template text) / '${' (inside a template substitution), supports nesting
   for (let k = open; k < line.length; k++) {
     const c = line[k];
+    const tplTop = tplSt[tplSt.length - 1];
+    if (tplTop === '`') {
+      if (c === '\\') k++;
+      else if (c === '`') tplSt.pop();
+      else if (c === '$' && line[k + 1] === '{') { tplSt.push('${'); k++; }
+      continue;
+    }
     if (q) { if (c === '\\') k++; else if (c === q) q = null; continue; }
-    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === '`') { tplSt.push('`'); continue; }
+    if (c === '}' && tplTop === '${') { tplSt.pop(); continue; }
     if (c === '/' && depth > 0 && line[k + 1] !== '/' && line[k + 1] !== '*') {
-      // Regex literal (after `=`, `(`, `,`, `:` or `?`): skip it, including character classes.
-      let b = k - 1;
-      while (b >= 0 && /\s/.test(line[b])) b--;
-      if (b >= 0 && /[=(,:?!&|>+\-*%<~;{[]/.test(line[b])) {
+      // Regex literal (after an operator, `(`, `,`, `:` or `return`): skip it, including character classes.
+      if (/(?:[=(,:?!&|>+\-*%<~;{[]|\breturn|\btypeof)\s*$/.test(line.slice(0, k))) {
         let j = k + 1, inClass = false, closed = false;
         for (; j < line.length; j++) {
           const d = line[j];
@@ -2965,8 +3052,10 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
 
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+    let line = lines[i].trim();
     if (!line || line.startsWith('//') || line.startsWith('#')) continue;
+    // Trailing `// note` on literal-free op lines is a comment, not part of the op.
+    if (/^@(rename|dropparam|move|organize)\s/.test(line)) line = line.replace(/\s+\/\/.*$/, '').trim();
 
     let m;
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
@@ -2998,6 +3087,7 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
           inBlock = true;
           continue;
         }
+        if (!inBlock && lines[i].trim() !== '') throw new Error(`Malformed @replace block for ${sym}: unexpected line before <<< (ops must not be written between the @replace header and its <<< delimiter): ${lines[i].trim().slice(0, 80)}`);
         if (inBlock && lines[i].trim() === '>>>') { closed = true; break; }
         if (inBlock) body.push(lines[i]);
       }
