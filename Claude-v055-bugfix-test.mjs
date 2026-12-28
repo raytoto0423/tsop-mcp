@@ -1,11 +1,11 @@
 // Regression tests for the v0.5.5 bug-fix pass: Hangul routing/identifiers, MCP argument validation,
 // JSON-RPC error codes, lite toolset consistency, Content-Length framing with multibyte args, write atomicity.
 import { spawn } from 'node:child_process';
-import { cpSync, rmSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
+import { existsSync, cpSync, rmSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { routeEditTask, writeChangedFilesToDisk } from './Gemini-tsop-engine.mjs';
+import { routeEditTask, writeChangedFilesToDisk, ts, opAddParam, opDropParam, opReorderParams, typecheckFiles, opRename, opReplaceSymbol, opMoveSymbol } from './Gemini-tsop-engine.mjs';
 
 const dir = dirname(fileURLToPath(import.meta.url));
 let fails = 0, n = 0;
@@ -230,6 +230,72 @@ async function addParamCase(label, aTs, bTs, paramDecl, callArg, funcName = 'f')
   ok(r.error && r.error.code === -32602 && unchanged(), 'lite: hidden tsop_rename cannot write');
   lite.close();
 }
+
+// ---- v0.5.6: semantic safety gate (shadow-VM: run before/after, refuse when unsure) ----
+{
+  const runVm = (files) => {
+    const cache = {};
+    const load = (k) => {
+      if (cache[k]) return cache[k];
+      const out = (cache[k] = {});
+      const js = ts.transpileModule(files[k], { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+      new Function('exports', 'require', js)(out, (q) => load(q.slice(2) + '.ts'));
+      return out;
+    };
+    return JSON.stringify(load('main.ts').result);
+  };
+  const R = 'export const result=';
+  const F = 'export function f(a:number,b:number){return 10*a+b} ';
+  // [id, source, op, args] — must be REFUSED or keep identical runtime result with 0 type errors
+  const cases = [
+    ['getter order', F + 'let i=0;const o={get x(){return ++i}};' + R + 'o && f(o.x,o.x)', 'reorder', 'b,a'],
+    ['default order', 'let i=0;export function f(a=++i,b=++i){return 10*a+b} ' + R + 'f()', 'reorder', 'b,a'],
+    ['optional arg omitted (stack overflow)', 'export function f(a=1,b=2){return 10*a+b} ' + R + 'f(3)', 'reorder', 'b,a'],
+    ['single identity (stack overflow)', 'export function f(a:number){return a} ' + R + 'f(1)', 'reorder', 'a'],
+    ['rest args kept', 'export function f(a:number,b:number,...xs:number[]){return [a,b,...xs]} ' + R + 'f(1,2,3,4)', 'reorder', 'b,a,xs'],
+    ['arguments[0]', 'export function f(a:number,b:number){return arguments[0]} ' + R + 'f(1,2)', 'reorder', 'b,a'],
+    ['bind', F + 'const g=f.bind(null,1);' + R + 'g(2)', 'reorder', 'b,a'],
+    ['drop arg side effect', 'export function f(a=1,b=2){return a} let i=0;' + R + '[f(1,++i),i]', 'drop', 'b'],
+    ['drop default side effect', 'let i=0;export function f(a=1,b=++i){return a} ' + R + '[f(),i]', 'drop', 'b'],
+    ['drop captured name', 'const b=9;export function f(a=1,b=2){return a+b} ' + R + 'f(1,2)', 'drop', 'b'],
+    ['drop used as value', 'export function f(this:{k:number},u:number,b=100){return this.k+b} const o={k:5,f};' + R + 'o.f(1,20)', 'drop', 'u'],
+    ['add with this param', 'export function f(this:void,a=1){return arguments.length} ' + R + 'f()', 'add', ''],
+  ];
+  for (const [id, src, op, arg] of cases) {
+    const files = { 'main.ts': src };
+    const expected = runVm(files);
+    let after = null, refused = null;
+    try {
+      after = op === 'drop' ? opDropParam(files, 'main.ts', 'f', arg) : op === 'add' ? opAddParam(files, 'main.ts', 'f', 'c=0', '9') : opReorderParams(files, 'main.ts', 'f', arg);
+    } catch (e) { refused = e.message; }
+    if (refused !== null) { ok(/^@(add|drop|reorder)param/.test(refused), `semantic gate refuses: ${id}`); continue; }
+    const tc = typecheckFiles(after);
+    const got = tc.ok ? runVm(after) : 'TYPE_ERROR';
+    ok(op === 'add' ? got === '2' : got === expected, `semantic gate keeps behaviour: ${id} (${got})`);
+  }
+  // callback value-use must not silently receive the new parameter
+  let msg = '';
+  try { opAddParam({ 'main.ts': F + R + '[1,2].map(f as any)' }, 'main.ts', 'f', 'c=0', '9'); } catch (e) { msg = e.message; }
+  ok(/value|callback/.test(msg), 'addparam refuses function passed as callback');
+  // path traversal
+  const cage = mkdtempSync(join(tmpdir(), 'tsop-trav-')); tmps.push(cage);
+  mkdirSync(join(cage, 'proj'));
+  let blocked = false;
+  try { writeChangedFilesToDisk(join(cage, 'proj'), {}, { '../escaped.ts': 'x' }); } catch { blocked = true; }
+  ok(blocked && !existsSync(join(cage, 'escaped.ts')), 'write outside project root is refused');
+}
+  // rename collision / multi-declarator replace / move import dedup
+  let r1 = '';
+  try { opRename({ 'a.ts': 'export const tax = 10;\n', 'main.ts': "import { tax } from './a';\nexport function run() { const fee = 999; return tax + fee; }\n" }, 'a.ts', 'tax', 'fee'); } catch (e) { r1 = e.message; }
+  ok(/already declared in scope/.test(r1), 'rename refuses name that shadows/collides at a use site');
+  const okRen = opRename({ 'a.ts': 'export const tax = 10;\n', 'main.ts': "import { tax } from './a';\nexport const q = tax;\n" }, 'a.ts', 'tax', 'vat');
+  ok(/vat/.test(okRen['main.ts'] || okRen.afterFiles?.['main.ts'] || JSON.stringify(okRen)), 'rename without collision still works');
+  let r2 = '';
+  try { opReplaceSymbol({ 'a.ts': 'export const a = 1, b = 2;\n' }, 'a.ts', 'a', 'export const a = 10;'); } catch (e) { r2 = e.message; }
+  ok(/sibling/.test(r2), 'replace refuses multi-declarator statement');
+  const mv = opMoveSymbol({ 'dep.ts': 'export const val = 10;\n', 'a.ts': "import { val } from './dep';\nexport function f1(): number { return val + 1; }\n", 'b.ts': 'import { val } from "./dep";\nexport function f2(): number { return val + 2; }\n' }, 'a.ts', 'f1', 'b.ts');
+  const bsrc = typeof mv === 'object' ? (mv['b.ts'] ?? mv.afterFiles?.['b.ts'] ?? JSON.stringify(mv)) : String(mv);
+  ok((bsrc.match(/import \{ val \}/g) || []).length === 1, 'move does not duplicate an import already present with other quotes');
 
 for (const w of tmps) try { rmSync(w, { recursive: true, force: true }); } catch {}
 console.log(fails ? `${fails}/${n} FAILED` : `ALL ${n} PASSED`);

@@ -30,7 +30,7 @@ import {
   renameSync,
   watch,
 } from 'node:fs';
-import { join, relative, dirname, resolve, extname, posix } from 'node:path';
+import { join, relative, dirname, resolve, extname, posix, isAbsolute } from 'node:path';
 import {
   createHash,
   generateKeyPairSync,
@@ -530,6 +530,24 @@ export function loadProjectFromDisk(rootDir, opts = {}) {
   };
 }
 
+// Windows: antivirus/indexers can briefly lock files -> renameSync throws EPERM/EBUSY/EACCES. Back off, then fall back to
+// an in-place write (the caller's rollback still restores every earlier file if this also fails).
+function renameWithRetry(tmp, target, text) {
+  const delays = [5, 10, 20, 40, 80, 160, 320];
+  for (let i = 0; ; i++) {
+    try { renameSync(tmp, target); return; }
+    catch (err) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err && err.code)) throw err;
+      if (i >= delays.length) {
+        writeFileSync(target, text, 'utf8');
+        try { unlinkSync(tmp); } catch { /* ignore */ }
+        return;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[i]);
+    }
+  }
+}
+
 export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineEndings = {}) {
   const written = [];
   const created = [];
@@ -550,6 +568,8 @@ export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineE
     for (const [rel, nextText] of Object.entries(afterFiles)) {
       if (beforeFiles[rel] === nextText) continue;
       const target = join(scanRoot, rel);
+      const relToRoot = relative(resolve(scanRoot), resolve(target));
+      if (relToRoot.startsWith('..') || isAbsolute(relToRoot)) throw new Error(`Refusing to write outside the project root: ${rel}`);
       const isNew = !(rel in beforeFiles);
       mkdirSync(dirname(target), { recursive: true });
       const eol = lineEndings[rel] || '\n';
@@ -559,7 +579,7 @@ export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineE
       const tmp = `${target}.tsop-tmp-${process.pid}-${Date.now()}`;
       try {
         writeFileSync(tmp, outText, 'utf8');
-        renameSync(tmp, target);
+        renameWithRetry(tmp, target, outText);
       } catch (err) {
         try { unlinkSync(tmp); } catch { /* ignore */ }
         throw err;
@@ -1176,22 +1196,78 @@ function applySpans(filesMap, editsByFile) {
   return out;
 }
 
+function unwrapCallee(e) {
+  while (e && (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || (ts.isSatisfiesExpression && ts.isSatisfiesExpression(e)))) e = e.expression;
+  return e;
+}
+
+// A call only counts when the identifier at `pos` IS the callee (`f(..)`, `ns.f(..)`), not something nested in it
+// such as `f.bind(..)(..)` or `g(f)(..)`.
 function findEnclosingCall(sf, pos, isConstructor = false) {
   let found = null;
   function visit(node) {
     if (pos < node.getStart(sf) || pos > node.getEnd()) return;
-    if (isConstructor && ts.isNewExpression(node)) {
-      const expr = node.expression;
-      if (pos >= expr.getStart(sf) && pos <= expr.getEnd()) found = node;
-    } else if (!isConstructor && ts.isCallExpression(node)) {
-      const expr = node.expression;
-      if (pos >= expr.getStart(sf) && pos <= expr.getEnd()) found = node;
+    if ((isConstructor && ts.isNewExpression(node)) || (!isConstructor && ts.isCallExpression(node))) {
+      const callee = unwrapCallee(node.expression);
+      if (callee && ((ts.isIdentifier(callee) && callee.getStart(sf) === pos) || (ts.isPropertyAccessExpression(callee) && callee.name.getStart(sf) === pos))) found = node;
     }
     ts.forEachChild(node, visit);
   }
   visit(sf);
   return found;
 }
+
+// Classify a non-call reference: 'decl' (import/export/type position), 'alias' (const g = f), 'method' (f.bind/call/apply), 'value'.
+function classifyNonCallRef(sf, pos) {
+  let tok = null;
+  (function find(n) {
+    if (pos < n.getStart(sf) || pos >= n.getEnd()) return;
+    if (ts.isIdentifier(n) && n.getStart(sf) === pos) tok = n;
+    ts.forEachChild(n, find);
+  })(sf);
+  const par = tok && tok.parent;
+  if (!par) return 'value';
+  if (ts.isImportSpecifier(par) || ts.isExportSpecifier(par) || ts.isImportClause(par) || ts.isNamespaceImport(par) || ts.isTypeReferenceNode(par) || ts.isTypeQueryNode(par) || ts.isImportEqualsDeclaration(par)) return 'decl';
+  if (ts.isVariableDeclaration(par) && par.initializer === tok && ts.isIdentifier(par.name)) return 'alias';
+  if (ts.isPropertyAccessExpression(par) && par.expression === tok && ['bind', 'call', 'apply'].includes(par.name.text)) return 'method';
+  return 'value';
+}
+
+const isThisParam = (p) => ts.isIdentifier(p.name) && p.name.text === 'this';
+const realParams = (fn) => fn.parameters.filter((p) => !isThisParam(p));
+
+function bodyUsesArguments(fn) {
+  let used = false;
+  (function walk(n) {
+    if (used) return;
+    if (ts.isIdentifier(n) && n.text === 'arguments' && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) { used = true; return; }
+    if (n !== fn && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n))) return; // own `arguments`
+    ts.forEachChild(n, walk);
+  })(fn);
+  return used;
+}
+
+const isLiteralish = (n) =>
+  ts.isNumericLiteral(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ||
+  n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword || n.kind === ts.SyntaxKind.NullKeyword ||
+  (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(n.operand));
+
+const hasEffect = (n) => {
+  let eff = false;
+  const walk = (x) => {
+    if (eff) return;
+    if (
+      ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isAwaitExpression(x) || ts.isYieldExpression(x) ||
+      ts.isDeleteExpression(x) || ts.isTaggedTemplateExpression(x) ||
+      (ts.isPrefixUnaryExpression(x) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)) ||
+      ts.isPostfixUnaryExpression(x) ||
+      (ts.isBinaryExpression(x) && x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+    ) { eff = true; return; }
+    ts.forEachChild(x, walk);
+  };
+  walk(n);
+  return eff;
+};
 
 function findFunctionTargets(sf, funcName) {
   const [topName, memberName] = funcName.split('.');
@@ -1302,6 +1378,30 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
       });
     }
   }
+  // Collision guard: refuse if newName is already visible (a different symbol) at any renamed site.
+  const checker = program.getTypeChecker();
+  const flags = ts.SymbolFlags.Value | ts.SymbolFlags.Type | ts.SymbolFlags.Namespace | ts.SymbolFlags.Alias;
+  const oldSym = checker.getSymbolAtLocation(idNode);
+  for (const key of seenEdits) {
+    const ci = key.lastIndexOf(':');
+    const rel = key.slice(0, ci);
+    const start = Number(key.slice(ci + 1));
+    const rsf = program.getSourceFile(toVPath(rel));
+    if (!rsf) continue;
+    let node = rsf;
+    (function find(x) {
+      if (start >= x.getStart(rsf) && start < x.getEnd()) {
+        node = x;
+        ts.forEachChild(x, find);
+      }
+    })(rsf);
+    for (const sym of checker.getSymbolsInScope(node, flags)) {
+      if (sym.getName() !== newName || sym === oldSym) continue;
+      const decls = sym.declarations || [];
+      if (decls.length && decls.every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) continue;
+      throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is already declared in scope at ${rel}. Choose a different name.`);
+    }
+  }
   return applySpans(filesMap, editsByFile);
 }
 
@@ -1323,6 +1423,19 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
     editsByFile.get(rel).push({ start, end, newText });
   };
 
+  const newName = (String(paramDecl).match(/^\s*(?:\.\.\.)?([A-Za-z_$][\w$]*)/) || [])[1];
+  if (newName) {
+    for (const fn of decls) {
+      if (!fn.body) continue;
+      let clash = false;
+      (function walk(n) {
+        if (clash) return;
+        if (ts.isIdentifier(n) && n.text === newName && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(n.parent && ts.isPropertyAssignment(n.parent) && n.parent.name === n)) clash = true;
+        ts.forEachChild(n, walk);
+      })(fn.body);
+      if (clash) throw new Error(`@addparam: name "${newName}" is already used inside ${funcName}; the new parameter would shadow an outer variable. Pick another name.`);
+    }
+  }
   for (const fn of decls) {
     if (fn.parameters.length === 0) {
       // NodeArray.pos sits right after the "(" token, so comments/type-parameter text cannot mislead us.
@@ -1340,7 +1453,7 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
     // The new param is appended after the existing non-rest params, so a call site that
     // omitted optional/defaulted ones must pad them with `void 0` (immune to a shadowed `undefined`).
     const implDecl = decls.find((d) => d.body) || decls[0];
-    const oldParamCount = implDecl.parameters.filter((p) => !p.dotDotDotToken).length;
+    const oldParamCount = realParams(implDecl).filter((p) => !p.dotDotDotToken).length;
     // Worklist: the function itself plus any `const g = f` aliases (their call sites are found via g).
     const symQueue = [{ fileName: vp, pos: nameNode.getStart(sf) }];
     const seenSyms = new Set([`${vp}:${nameNode.getStart(sf)}`]);
@@ -1355,15 +1468,22 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
           const rSf = program.getSourceFile(ref.fileName);
           const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
           if (!callNode) {
-            // alias: `const g = f;` -> follow g
-            const idn = deepestNodeAt(rSf, ref.textSpan.start);
-            const vd = idn && idn.parent;
-            if (vd && ts.isVariableDeclaration(vd) && vd.initializer === idn && ts.isIdentifier(vd.name)) {
-              const key = `${ref.fileName}:${vd.name.getStart(rSf)}`;
-              if (!seenSyms.has(key)) {
-                seenSyms.add(key);
-                symQueue.push({ fileName: ref.fileName, pos: vd.name.getStart(rSf) });
+            const kind = classifyNonCallRef(rSf, ref.textSpan.start);
+            if (kind === 'alias') {
+              // alias: `const g = f;` -> follow g
+              const idn = deepestNodeAt(rSf, ref.textSpan.start);
+              const vd = idn && idn.parent;
+              if (vd && ts.isVariableDeclaration(vd) && vd.initializer === idn && ts.isIdentifier(vd.name)) {
+                const key = `${ref.fileName}:${vd.name.getStart(rSf)}`;
+                if (!seenSyms.has(key)) {
+                  seenSyms.add(key);
+                  symQueue.push({ fileName: ref.fileName, pos: vd.name.getStart(rSf) });
+                }
               }
+            } else if (kind === 'method') {
+              throw new Error(`@addparam cannot safely add an argument: ${funcName} is used with bind/call/apply in ${rRel}`);
+            } else if (kind === 'value') {
+              throw new Error(`@addparam cannot safely add an argument: ${funcName} is passed or used as a value (not called) in ${rRel}; a callback caller could feed the new parameter.`);
             }
             continue;
           }
@@ -1424,8 +1544,21 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
   if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
 
   const impl = decls.find((d) => d.body) || decls[0];
-  const paramIdx = impl.parameters.findIndex((p) => p.name.getText(sf) === paramName);
+  const paramIdx = realParams(impl).findIndex((p) => p.name.getText(sf) === paramName);
   if (paramIdx < 0) throw new Error(`Param not found: ${paramName} in ${funcName}`);
+  for (const fn of decls) {
+    if (bodyUsesArguments(fn)) throw new Error(`@dropparam cannot safely drop a parameter: ${funcName} reads \`arguments\``);
+  }
+  {
+    const pn = realParams(impl)[paramIdx];
+    if (pn.initializer && hasEffect(pn.initializer)) throw new Error(`@dropparam cannot drop ${paramName}: its default value has side effects`);
+    if (ts.isIdentifier(pn.name)) {
+      const used = (service.findReferences(vp, pn.name.getStart(sf)) || []).some((sym) => sym.references.some((r) => !r.isDefinition));
+      if (used) throw new Error(`@dropparam cannot drop ${paramName}: it is still used inside ${funcName}`);
+    } else {
+      throw new Error(`@dropparam cannot drop destructured parameter ${paramName}`);
+    }
+  }
 
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
@@ -1434,15 +1567,16 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
   };
 
   for (const fn of decls) {
-    if (paramIdx >= fn.parameters.length) continue;
-    const p = fn.parameters[paramIdx];
-    if (fn.parameters.length === 1) {
+    const ps = realParams(fn);
+    if (paramIdx >= ps.length) continue;
+    const p = ps[paramIdx];
+    if (ps.length === 1) {
       addEdit(relFile, p.getStart(sf), p.getEnd(), '');
-    } else if (paramIdx === fn.parameters.length - 1) {
-      const prev = fn.parameters[paramIdx - 1];
+    } else if (paramIdx === ps.length - 1) {
+      const prev = ps[paramIdx - 1];
       addEdit(relFile, prev.getEnd(), p.getEnd(), '');
     } else {
-      const next = fn.parameters[paramIdx + 1];
+      const next = ps[paramIdx + 1];
       addEdit(relFile, p.getStart(sf), next.getStart(sf), '');
     }
   }
@@ -1456,13 +1590,21 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
       if (!(rRel in filesMap)) continue;
       const rSf = program.getSourceFile(ref.fileName);
       const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
-      if (!callNode || !callNode.arguments) continue;
+      if (!callNode) {
+        const kind = classifyNonCallRef(rSf, ref.textSpan.start);
+        if (kind === 'method') throw new Error(`@dropparam cannot safely drop: ${funcName} is used with bind/call/apply in ${rRel}`);
+        if (kind === 'value') throw new Error(`@dropparam cannot safely drop: ${funcName} is passed or stored as a value (not called) in ${rRel}, so its callers cannot all be found`);
+        continue;
+      }
+      if (!callNode.arguments) continue;
       const callKey = `${rRel}:${callNode.getStart(rSf)}`;
       if (seenCalls.has(callKey)) continue;
       seenCalls.add(callKey);
       const args = callNode.arguments;
+      if (args.slice(0, paramIdx + 1).some((x) => ts.isSpreadElement(x))) throw new Error(`@dropparam cannot safely drop with a spread argument in ${rRel}`);
       if (paramIdx >= args.length) continue;
       const a = args[paramIdx];
+      if (hasEffect(a)) throw new Error(`@dropparam cannot drop: the argument has side effects at a call in ${rRel}. Hoist it into a variable first.`);
       if (args.length === 1) {
         addEdit(rRel, a.getStart(rSf), a.getEnd(), '');
       } else if (paramIdx === args.length - 1) {
@@ -1490,7 +1632,8 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
   if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
 
   const impl = decls.find((d) => d.body) || decls[0];
-  const oldNames = impl.parameters.map((p) => p.name.getText(sf));
+  const implReal = realParams(impl);
+  const oldNames = implReal.map((p) => p.name.getText(sf).replace(/^\.\.\./, ''));
   const wanted = Array.isArray(newOrderList)
     ? newOrderList.map((x) => x.trim()).filter(Boolean)
     : String(newOrderList)
@@ -1509,6 +1652,24 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
   if (new Set(perm).size !== perm.length) {
     throw new Error(`@reorderparam duplicate parameter in order list: ${wanted.join(', ')}`);
   }
+  const isIdentityPerm = perm.every((v, i) => v === i);
+  if (!isIdentityPerm) {
+    for (const fn of decls) {
+      if (bodyUsesArguments(fn)) throw new Error(`@reorderparam cannot safely reorder: ${funcName} reads \`arguments\``);
+    }
+    const ps = implReal;
+    const restIdx = ps.findIndex((p) => p.dotDotDotToken);
+    if (restIdx >= 0 && perm[perm.length - 1] !== restIdx) throw new Error(`@reorderparam cannot move the rest parameter of ${funcName}; it must stay last`);
+    // Default initializers run in parameter order: reordering is only safe when at most one is non-literal and it reads no sibling.
+    const sibNames = new Set(oldNames);
+    const nonLit = ps.filter((p) => p.initializer && !isLiteralish(p.initializer));
+    if (nonLit.length > 1) throw new Error(`@reorderparam cannot safely reorder: ${funcName} has several non-literal default values whose evaluation order would change`);
+    for (const p of nonLit) {
+      let reads = false;
+      (function w(n) { if (ts.isIdentifier(n) && sibNames.has(n.text)) reads = true; ts.forEachChild(n, w); })(p.initializer);
+      if (reads || hasEffect(p.initializer)) throw new Error(`@reorderparam cannot safely reorder: default value of ${p.name.getText(sf)} has side effects or reads another parameter`);
+    }
+  }
 
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
@@ -1517,36 +1678,16 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
   };
 
   for (const fn of decls) {
-    if (fn.parameters.length !== oldNames.length) continue;
-    const paramTexts = fn.parameters.map((p) => filesMap[relFile].slice(p.getStart(sf), p.getEnd()));
+    const ps = realParams(fn);
+    if (ps.length !== oldNames.length) continue;
+    const paramTexts = ps.map((p) => filesMap[relFile].slice(p.getStart(sf), p.getEnd()));
     const reordered = perm.map((oldIdx) => paramTexts[oldIdx]).join(', ');
-    addEdit(relFile, fn.parameters[0].getStart(sf), fn.parameters[fn.parameters.length - 1].getEnd(), reordered);
+    addEdit(relFile, ps[0].getStart(sf), ps[ps.length - 1].getEnd(), reordered);
   }
 
   const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
   const seenCalls = new Set();
   const callsByFile = new Map(); // rel -> [{ s, e, sf, args: [{s,e}] }]
-  const isIdentityPerm = perm.every((v, i) => v === i);
-  const isLiteralish = (n) =>
-    ts.isNumericLiteral(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ||
-    n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword || n.kind === ts.SyntaxKind.NullKeyword ||
-    (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(n.operand));
-  const hasEffect = (n) => {
-    let eff = false;
-    const walk = (x) => {
-      if (eff) return;
-      if (
-        ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isAwaitExpression(x) || ts.isYieldExpression(x) ||
-        ts.isDeleteExpression(x) || ts.isTaggedTemplateExpression(x) ||
-        (ts.isPrefixUnaryExpression(x) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)) ||
-        (ts.isPostfixUnaryExpression(x)) ||
-        (ts.isBinaryExpression(x) && x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
-      ) { eff = true; return; }
-      ts.forEachChild(x, walk);
-    };
-    walk(n);
-    return eff;
-  };
   for (const sym of refs) {
     for (const ref of sym.references) {
       if (ref.isDefinition) continue;
@@ -1555,17 +1696,8 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
       const rSf = program.getSourceFile(ref.fileName);
       const callNode = findEnclosingCall(rSf, ref.textSpan.start, isConstructor);
       if (!callNode) {
-        // A reference that is not a call (callback / value use / alias assignment) cannot be rewritten safely.
-        let tok = null;
-        const find = (n) => {
-          if (ref.textSpan.start < n.getStart(rSf) || ref.textSpan.start >= n.getEnd()) return;
-          if (ts.isIdentifier(n) && n.getStart(rSf) === ref.textSpan.start) tok = n;
-          ts.forEachChild(n, find);
-        };
-        find(rSf);
-        const par = tok && tok.parent;
-        const declOnly = par && (ts.isImportSpecifier(par) || ts.isExportSpecifier(par) || ts.isImportClause(par) || ts.isNamespaceImport(par) || ts.isTypeReferenceNode(par));
-        if (!declOnly) {
+        // A reference that is not a call (callback / value use / alias assignment / bind) cannot be rewritten safely.
+        if (classifyNonCallRef(rSf, ref.textSpan.start) !== 'decl') {
           throw new Error(`@reorderparam cannot safely reorder: ${funcName} is used as a value (not called) in ${rRel}`);
         }
         continue;
@@ -1582,10 +1714,12 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
         }
       }
       if (!isIdentityPerm && args.length > 1) {
-        const eff = args.filter(hasEffect).length;
-        if (eff > 0 && !(eff === 1 && args.every((a) => hasEffect(a) || isLiteralish(a)))) {
-          throw new Error(`@reorderparam cannot safely reorder arguments with side effects in ${rRel}`);
-        }
+        // Only trivially order-independent arguments may move: literals, identifiers, `this`, function values.
+        // Property reads may hit getters, so at most one non-trivial argument is allowed, and then the rest must be literals.
+        const trivial = (a) => isLiteralish(a) || ts.isIdentifier(a) || a.kind === ts.SyntaxKind.ThisKeyword || ts.isArrowFunction(a) || ts.isFunctionExpression(a);
+        const nontrivial = args.filter((a) => !trivial(a));
+        const ok = nontrivial.length === 0 || (nontrivial.length === 1 && (!hasEffect(nontrivial[0]) ? args.every((a) => a === nontrivial[0] || isLiteralish(a) || ts.isIdentifier(a)) : args.every((a) => a === nontrivial[0] || isLiteralish(a))));
+        if (!ok) throw new Error(`@reorderparam cannot safely reorder arguments whose evaluation order may matter (calls, getters, side effects) in ${rRel}. Hoist them into variables first.`);
       }
       if (!callsByFile.has(rRel)) callsByFile.set(rRel, []);
       callsByFile.get(rRel).push({
@@ -1598,8 +1732,8 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
   // Compose nested calls: inner rewrites are folded into the outer argument text (no overlapping edits).
   for (const [rRel, calls] of callsByFile) {
     const src = filesMap[rRel];
-    const renderSpan = (start, end) => {
-      const inner = calls.filter((c) => c.s >= start && c.e <= end);
+    const renderSpan = (start, end, self = null) => {
+      const inner = calls.filter((c) => c !== self && c.s >= start && c.e <= end);
       const top = inner
         .filter((c) => !inner.some((o) => o !== c && o.s <= c.s && o.e >= c.e && (o.s !== c.s || o.e !== c.e)))
         .sort((x, y) => x.s - y.s);
@@ -1612,10 +1746,13 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
       return out + src.slice(pos, end);
     };
     const renderCall = (c) => {
-      const argTexts = c.args.map((a) => renderSpan(a.s, a.e));
+      const argTexts = c.args.map((a) => renderSpan(a.s, a.e, c));
       const newArgs = perm.map((oldIdx) => (oldIdx < argTexts.length ? argTexts[oldIdx] : undefined));
       while (newArgs.length > 0 && newArgs[newArgs.length - 1] === undefined) newArgs.pop();
-      return newArgs.map((v) => (v === undefined ? 'undefined' : v)).join(', ');
+      // Extra arguments (they feed a trailing rest parameter) keep their position after the permuted ones.
+      const extra = argTexts.slice(perm.length);
+      if (extra.length) while (newArgs.length < perm.length) newArgs.push(undefined);
+      return newArgs.map((v) => (v === undefined ? 'void 0' : v)).concat(extra).join(', ');
     };
     const top = calls.filter((c) => !calls.some((o) => o !== c && o.s <= c.s && o.e >= c.e && c.s !== o.s));
     // A call is nested if it lies strictly inside another call's argument span.
@@ -1865,7 +2002,36 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   }
 
   // Filter out imports already present in toRel
-  const filteredToImports = toImportLines.filter((line) => !existingTo.includes(line.trim()));
+  const boundInTo = new Set();
+  if (toSf) for (const st of toSf.statements) {
+    if (!ts.isImportDeclaration(st) || !st.importClause) continue;
+    const ic = st.importClause;
+    if (ic.name) boundInTo.add(ic.name.text);
+    if (ic.namedBindings) {
+      if (ts.isNamespaceImport(ic.namedBindings)) boundInTo.add(ic.namedBindings.name.text);
+      else for (const el of ic.namedBindings.elements) boundInTo.add(el.name.text);
+    }
+  }
+  const filteredToImports = [];
+  for (const line of toImportLines) {
+    if (existingTo.includes(line.trim())) continue;
+    const lsf = ts.createSourceFile('x.ts', line, ts.ScriptTarget.ESNext, true);
+    const ist = lsf.statements[0];
+    const ic = ist && ts.isImportDeclaration(ist) ? ist.importClause : null;
+    if (ic && ic.namedBindings && ts.isNamedImports(ic.namedBindings)) {
+      const keep = ic.namedBindings.elements.filter((el) => !boundInTo.has(el.name.text));
+      if (keep.length === 0) continue;
+      if (keep.length < ic.namedBindings.elements.length) {
+        const q = ist.moduleSpecifier.text;
+        filteredToImports.push(`import ${ic.isTypeOnly ? 'type ' : ''}{ ${keep.map((el) => el.getText(lsf)).join(', ')} } from '${q}';`);
+        continue;
+      }
+    } else if (ic) {
+      const nm = ic.name ? ic.name.text : ic.namedBindings && ts.isNamespaceImport(ic.namedBindings) ? ic.namedBindings.name.text : null;
+      if (nm && boundInTo.has(nm)) continue;
+    }
+    filteredToImports.push(line);
+  }
   let nextToContent;
   if (!existingTo.trim()) {
     nextToContent = (filteredToImports.length ? filteredToImports.join('\n') + '\n\n' : '') + movedCode + '\n';
@@ -2048,6 +2214,9 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
     } else if (!memberName && ts.isVariableStatement(st)) {
       for (const d of st.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.name.text === topName) {
+          if (st.declarationList.declarations.length > 1) {
+            throw new Error(`@replace cannot safely replace ${topName}: it shares a declaration with sibling variables. Split it into separate statements first.`);
+          }
           start = st.getStart(sf);
           end = st.getEnd();
           break;
