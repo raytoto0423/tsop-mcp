@@ -137,8 +137,15 @@ function callDaemonOnce(endpoint, method, params = {}, timeoutMs = 30000) {
   });
 }
 
+function metaMatchesSub(meta, subDir) {
+  if (!meta) return false;
+  const norm = (v) => (v ? String(v).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '') : '');
+  return norm(meta.subDir) === norm(subDir);
+}
+
 export async function getDaemonStatus(rootDir, subDir = '') {
-  const meta = readDaemonMeta(rootDir);
+  const rawMeta = readDaemonMeta(rootDir);
+  const meta = metaMatchesSub(rawMeta, subDir) ? rawMeta : null;
   const endpoint = meta?.endpoint || getDaemonEndpoint(rootDir, subDir);
   try {
     const res = await callDaemon(endpoint, 'status', {}, 2500);
@@ -149,7 +156,8 @@ export async function getDaemonStatus(rootDir, subDir = '') {
 }
 
 export async function stopDaemon(rootDir, subDir = '') {
-  const meta = readDaemonMeta(rootDir);
+  const rawMeta = readDaemonMeta(rootDir);
+  const meta = metaMatchesSub(rawMeta, subDir) ? rawMeta : null;
   const endpoint = meta?.endpoint || getDaemonEndpoint(rootDir, subDir);
   try {
     const res = await callDaemon(endpoint, 'shutdown', {}, 3000);
@@ -208,6 +216,7 @@ export async function startDaemonServer(opts = {}) {
   };
 
   function handleMethod(method, params = {}) {
+    if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Invalid request: params must be an object');
     requestCount++;
     resetIdleTimer();
     const targetDir = params.rootDir ? resolve(params.rootDir) : absRoot;
@@ -314,7 +323,7 @@ export async function startDaemonServer(opts = {}) {
         try {
           const req = JSON.parse(line);
           if (req && typeof req === 'object' && req.id !== undefined) reqId = req.id;
-          const result = handleMethod(req.method, req.params || {});
+          const result = handleMethod(req.method, req.params === undefined || req.params === null ? {} : req.params);
           if (!socket.destroyed && socket.writable) {
             socket.write(JSON.stringify({ id: req.id, result }) + '\n');
           }

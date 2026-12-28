@@ -128,7 +128,18 @@ function expandInlineNewlines(text) {
           }
         }
       }
-      if ((c === '"' || c === "'" || c === '`') && !ignore.has(i) && !(c === "'" && i > 0 && /[A-Za-z0-9]/.test(text[i - 1]))) {
+      if (c === "'" && !ignore.has(i)) {
+        // Rust lifetime / label (`&'a str`, `<'a>`, `'static`): not a string opener.
+        const m = /^'([A-Za-z_][A-Za-z0-9_]*)/.exec(text.slice(i, i + 40));
+        const prev = text[i - 1];
+        const after = m ? text[i + m[0].length] : undefined;
+        if (m && after !== "'" && (prev === '&' || prev === '<' || (/[,+:]/.test((text.slice(0, i).match(/(\S)\s*$/) || [])[1] || '') && /^(static|_|[a-z])$/.test(m[1]) && (after === undefined || /[\s,>)+{;\\]/.test(after))))) {
+          out += c;
+          continue;
+        }
+      }
+      const prefixed = c === "'" && i > 0 && /[A-Za-z0-9]/.test(text[i - 1]) && /(?:^|[^A-Za-z0-9_])(?:[rRbBfFuU]|[rR][bBfF]|[bBfF][rR])$/.test(text.slice(Math.max(0, i - 3), i));
+      if ((c === '"' || c === "'" || c === '`') && !ignore.has(i) && !(c === "'" && i > 0 && /[A-Za-z0-9]/.test(text[i - 1]) && !prefixed)) {
         q = c;
         qStart = i;
         out += c;
@@ -219,6 +230,7 @@ function parseFlags(args) {
   ]);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === '--') { pos.push(...args.slice(i + 1)); break; }
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       if (eq > 2) {
@@ -495,11 +507,11 @@ async function runCli() {
         if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res =
           subCmd === 'plan'
-            ? planRustTransactionOnDisk(dir, ops, { subDir: flags.sub })
+            ? planRustTransactionOnDisk(dir, ops, { subDir: flags.sub, strictCheck: flags['no-strict'] ? false : undefined })
             : executeRustTransactionOnDisk(dir, ops, {
                 subDir: flags.sub,
                 dryRun: !!flags['dry-run'],
-                strictCheck: flags['no-strict'] ? false : true,
+                strictCheck: flags['no-strict'] ? false : undefined,
               });
         if (flags.json) console.log(JSON.stringify(res, null, 2));
         else {
@@ -582,11 +594,11 @@ async function runCli() {
         // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
         if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res = subCmd === 'plan'
-          ? planPythonTransactionOnDisk(dir, ops, { subDir: flags.sub })
+          ? planPythonTransactionOnDisk(dir, ops, { subDir: flags.sub, strictCheck: flags['no-strict'] ? false : undefined })
           : executePythonTransactionOnDisk(dir, ops, {
               subDir: flags.sub,
               dryRun: !!flags['dry-run'],
-              strictCheck: flags['no-strict'] ? false : true,
+              strictCheck: flags['no-strict'] ? false : undefined,
             });
         if (flags.json) console.log(JSON.stringify(res, null, 2));
         else {

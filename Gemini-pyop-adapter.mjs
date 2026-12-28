@@ -90,10 +90,10 @@ function parsePyAddParamLine(line) {
     const c = line[k];
     if (q) {
       if (c === '\\') k++;
-      else if (c === q) q = null;
+      else if (q.length === 3 ? line.startsWith(q, k) : c === q) { k += q.length - 1; q = null; }
       continue;
     }
-    if (c === '"' || c === "'") q = c;
+    if (c === '"' || c === "'") q = line.startsWith(c.repeat(3), k) ? (k += 2, c.repeat(3)) : c;
     else if (c === '(') depth++;
     else if (c === ')') {
       depth--;

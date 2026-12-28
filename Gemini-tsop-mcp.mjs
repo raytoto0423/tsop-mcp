@@ -368,6 +368,13 @@ function handleToolCall(name, rawArgs = {}) {
             else if (c === '$' && str[i + 1] === '{') { st.push('${'); i++; }
             continue;
           }
+          if (c === '/' && str[i + 1] === '*') {
+            // Block comment (V8-49): brackets/quotes inside it are inert.
+            const ce = str.indexOf('*/', i + 2);
+            if (ce < 0) return { ok: false };
+            i = ce + 1;
+            continue;
+          }
           if (c === '"' || c === "'") {
             let j = i + 1;
             for (; j < str.length; j++) { if (str[j] === '\\') { j++; continue; } if (str[j] === c) break; }
@@ -431,7 +438,7 @@ function handleToolCall(name, rawArgs = {}) {
       let opLine;
       if (args.action === 'add') {
         if (!args.paramDecl) throw new Error('paramDecl is required for action="add"');
-        const callPart = args.callArg ? ` call:${args.callArg}` : '';
+        const callPart = typeof args.callArg === 'string' && args.callArg.trim() ? ` call:${args.callArg.trim()}` : '';
         opLine = `@addparam ${args.file} ${args.funcName} (${args.paramDecl})${callPart}`;
       } else if (args.action === 'drop') {
         if (!args.paramName) throw new Error('paramName is required for action="drop"');

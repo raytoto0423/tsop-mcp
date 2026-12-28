@@ -6,6 +6,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  statSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -82,16 +83,17 @@ export function validateReceiptSchema(receipt) {
   }
   if (!Array.isArray(receipt.ops)) errors.push('ops must be an array');
   if (!Array.isArray(receipt.changedFiles)) errors.push('changedFiles must be an array');
-  if (!receipt.beforeHashes || typeof receipt.beforeHashes !== 'object') {
+  const isPlainObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (!isPlainObj(receipt.beforeHashes)) {
     errors.push('beforeHashes must be an object');
   }
-  if (!receipt.afterHashes || typeof receipt.afterHashes !== 'object') {
+  if (!isPlainObj(receipt.afterHashes)) {
     errors.push('afterHashes must be an object');
   }
   if (
     !receipt.compilerCheck ||
-    typeof receipt.compilerCheck.baselineErrors !== 'number' ||
-    typeof receipt.compilerCheck.newTypeErrors !== 'number' ||
+    !Number.isInteger(receipt.compilerCheck.baselineErrors) || receipt.compilerCheck.baselineErrors < 0 ||
+    !Number.isInteger(receipt.compilerCheck.newTypeErrors) || receipt.compilerCheck.newTypeErrors < 0 ||
     typeof receipt.compilerCheck.passed !== 'boolean'
   ) {
     errors.push('compilerCheck must contain numeric baselineErrors, newTypeErrors, and boolean passed');
@@ -101,7 +103,7 @@ export function validateReceiptSchema(receipt) {
   }
   if (receipt.signature !== undefined) {
     const s = receipt.signature;
-    if (!s || s.alg !== 'Ed25519' || !/^[a-f0-9]{16}$/.test(s.keyId || '') || typeof s.sig !== 'string' || s.sig.length < 64) {
+    if (!s || s.alg !== 'Ed25519' || !/^[a-f0-9]{16}$/.test(s.keyId || '') || typeof s.sig !== 'string' || s.sig.length < 64 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(s.sig)) {
       errors.push('signature must be a valid Ed25519 signature object { alg, keyId, sig }');
     }
   }
@@ -178,7 +180,8 @@ export class OpProtocolRegistry {
     const lines = String(opsText || '')
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'));
+      .filter((l) => l && !l.startsWith('#') && !l.startsWith('//'))
+      .map((l) => l.replace(/\s+(?:\/\/|#)(?:\s.*|$)/, '')); // trailing comment must not contribute file tokens
     for (const line of lines) {
       const tokens = line.split(/\s+/);
       for (const tok of tokens.slice(1)) {
@@ -579,6 +582,10 @@ export function auditGitPr(rootDir, opts = {}) {
     registry = defaultRegistry,
   } = opts;
   const absRoot = resolve(rootDir);
+  const mcNum = typeof minCoverage === 'string' && minCoverage.trim() !== '' ? Number(minCoverage) : minCoverage;
+  if (typeof mcNum !== 'number' || !Number.isFinite(mcNum) || mcNum < 0 || mcNum > 100) {
+    return { ok: false, status: 'INVALID_ARGUMENT', error: `minCoverage must be a finite number between 0 and 100 (got ${JSON.stringify(minCoverage)})` };
+  }
   const gitRes = getGitChangedFiles(absRoot, { baseRef, headRef });
 
   if (!gitRes.isGitRepo || gitRes.error) {
@@ -756,7 +763,21 @@ export function auditGitPr(rootDir, opts = {}) {
 export function installGitHook(rootDir, opts = {}) {
   const { hook = 'pre-commit', requireSignature = false, force = false } = opts;
   const absRoot = resolve(rootDir);
-  const hooksDir = join(absRoot, '.git', 'hooks');
+  let hooksDir = join(absRoot, '.git', 'hooks');
+  try {
+    const dotGit = join(absRoot, '.git');
+    if (existsSync(dotGit) && statSync(dotGit).isFile()) {
+      // Worktree / submodule: `.git` is a pointer file "gitdir: <path>"; hooks live in the common git dir.
+      const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, 'utf8'));
+      if (m) {
+        const gitDir = resolve(absRoot, m[1]);
+        let common = gitDir;
+        const cf = join(gitDir, 'commondir');
+        if (existsSync(cf)) common = resolve(gitDir, readFileSync(cf, 'utf8').trim());
+        hooksDir = join(common, 'hooks');
+      }
+    }
+  } catch { /* fall through to default */ }
   if (!existsSync(hooksDir)) {
     return { ok: false, error: `Git hooks directory not found: ${hooksDir} (initialize git first)` };
   }

@@ -344,6 +344,7 @@ function localStructReceiver(ts, i, owner) {
     if (tx === '}') depth++;
     else if (tx === '{') { if (depth === 0) return false; depth--; }
     else if (depth === 0 && tx === name && ts[k].type === 'ident') {
+      if (ts[k + 1]?.text === '.' && !['.', '::', 'let', 'mut', 'ref'].includes(ts[k - 1]?.text)) continue; // a plain `name.method` use, not a binding
       let l = k - 1;
       if (ts[l]?.text === 'mut') l--;
       if (ts[l]?.text !== 'let' || ts[k + 1]?.text !== '=' || ts[k + 2]?.text !== owner || ts[k + 3]?.text !== '{') return false;
@@ -383,7 +384,10 @@ function skipGenerics(ctoks, idx) {
   let i = idx;
   while (i < ctoks.length) {
     if (ctoks[i].text === '<') depth++;
-    else if (ctoks[i].text === '>') {
+    else if (ctoks[i].text === '{') {
+      const close = findMatchingDelim(ctoks, i, '{', '}'); // const-generic block expression: `>` inside is not a closer
+      if (close !== -1) i = close;
+    } else if (ctoks[i].text === '>' && !(['-', '='].includes(ctoks[i - 1]?.text) && ctoks[i - 1].end === ctoks[i].start)) {
       depth--;
       if (depth === 0) return i + 1;
     }
@@ -552,8 +556,13 @@ export function extractRustSymbols(src) {
     if (kw === 'struct' || kw === 'enum' || kw === 'trait' || kw === 'type' || kw === 'const' || kw === 'static' || kw === 'mod') {
       const nameTok = ctoks[k + 1];
       if (nameTok && nameTok.type === 'ident') {
-        let j = k + 2;
-        while (j < ctoks.length && ctoks[j].text !== '{' && ctoks[j].text !== ';') j++;
+        let j = skipGenerics(ctoks, k + 2);
+        while (j < ctoks.length && ctoks[j].text !== '{' && ctoks[j].text !== ';') {
+          // skip `( ... )` / `[ ... ]` groups whole: tuple-struct fields may hold `{ N + 1 }` const-generic blocks
+          const cl = ctoks[j].text === '(' ? ')' : ctoks[j].text === '[' ? ']' : null;
+          const m2 = cl ? findMatchingDelim(ctoks, j, ctoks[j].text, cl) : -1;
+          j = m2 !== -1 ? m2 + 1 : j + 1;
+        }
         let endOffset = nameTok.end;
         let nextIdx = j + 1;
         if (kw === 'const' || kw === 'static' || kw === 'type') {
@@ -637,6 +646,7 @@ export function extractRustSymbols(src) {
             if (ctoks[mk]?.text === 'fn') {
               const parsed = parseFnAt(mk, targetType, mStart);
               if (parsed) {
+                if (forPos !== -1) parsed.symbol.traitImpl = true; // `impl Trait for Type`: part of the trait's contract, not an inherent method
                 symbols.push(parsed.symbol);
                 m = parsed.nextIdx;
                 continue;
@@ -680,7 +690,10 @@ function parseRsAddParamLine(line) {
       continue;
     }
     if (c === '"') q = c;
-    else if (c === '(') depth++;
+    else if (c === "'") {
+      const cm = line.slice(k).match(/^'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\])'/);
+      if (cm) k += cm[0].length - 1;
+    } else if (c === '(') depth++;
     else if (c === ')') {
       depth--;
       if (depth === 0) {
@@ -1055,15 +1068,18 @@ function applyRsRename(files, op) {
   validateRustIdentifier(op.newName);
 
   const parsed = extractRustSymbols(src);
-  const sym = parsed.symbols.find((s) => s.name === op.symbol);
-  if (!sym) throw new Error(`Rust symbol "${op.symbol}" not found in ${op.file}`);
+  const sym = parsed.symbols.find((s) => s.name === op.symbol && !s.traitImpl);
+  if (!sym) {
+    if (parsed.symbols.some((s) => s.name === op.symbol && s.traitImpl)) throw new Error(`Rust symbol "${op.symbol}" in ${op.file} is a trait-impl method; rename it on the trait itself (renaming only the impl would break the trait contract).`);
+    throw new Error(`Rust symbol "${op.symbol}" not found in ${op.file}`);
+  }
 
   if (parsed.symbols.some((s) => s.name === (sym.ownerType ? `${sym.ownerType}.${op.newName}` : op.newName))) {
     throw new Error(`Symbol "${op.newName}" already exists in ${op.file}`);
   }
 
   const nextFiles = { ...files };
-  const targetShort = sym.shortName;
+  const targetShort = sym.shortName.replace(/^r#/, '');
 
   for (const [rel, content] of Object.entries(nextFiles)) {
     const ctoks = codeToks(content);
@@ -1072,7 +1088,7 @@ function applyRsRename(files, op) {
     if (sym.ownerType) {
       // Method rename: update fn def inside impl ownerType AND .method( or OwnerType::method( calls
       const fParsed = extractRustSymbols(content);
-      const defSym = rel === op.file ? fParsed.symbols.find((s) => s.name === op.symbol) : null;
+      const defSym = rel === op.file ? fParsed.symbols.find((s) => s.name === op.symbol && !s.traitImpl) : null;
       if (defSym) {
         edits.push({ start: defSym.nameToken.start, end: defSym.nameToken.end, text: op.newName });
       }
@@ -1290,7 +1306,7 @@ function applyRsAddParam(files, op) {
             if (ctoks[k].text === modStem && ctoks[k + 1]?.text === '::' && modRefMatches(ctoks, k, modPath, rel)) {
               const bEnd = useBranchEnd(ctoks, k, e);
               for (let q = k + 2; q < bEnd; q++) {
-                if ((ctoks[q].type === 'ident' && ctoks[q].text === sym.shortName && ctoks[q + 1]?.text !== 'as') || (ctoks[q].text === '*' && ctoks[q - 1]?.text === '::')) imported = true;
+                if ((ctoks[q].type === 'ident' && ctoks[q].text === sym.shortName.replace(/^r#/, '') && ctoks[q + 1]?.text !== 'as') || (ctoks[q].text === '*' && ctoks[q - 1]?.text === '::')) imported = true;
               }
             }
           }
@@ -1301,7 +1317,7 @@ function applyRsAddParam(files, op) {
       const ownerAliases = sym.ownerType && !isDefFile ? aliasesFromModule(ctoks, modPath, sym.ownerType, rel) : new Set();
       for (let i = 0; i < ctoks.length; i++) {
         const tok = ctoks[i];
-        if (tok.type !== 'ident' || tok.text !== sym.shortName) continue;
+        if (tok.type !== 'ident' || tok.text !== sym.shortName.replace(/^r#/, '')) continue;
         const prev = ctoks[i - 1];
         if (prev?.text === 'fn') continue; // skip declaration
         const viaAliasA = sym.ownerType && prev?.text === '::' && ctoks[i - 3]?.text !== '::' && ownerAliases.has(ctoks[i - 2]?.text);
@@ -1403,6 +1419,9 @@ function applyRsMove(files, op) {
   const nextFiles = { ...files };
   let extracted = fromSrc.slice(sym.itemStart, sym.itemEnd);
   if (op.toFile in files) {
+    if (extractRustSymbols(files[op.toFile]).symbols.some((s2) => !s2.ownerType && s2.name === op.symbol)) {
+      throw new Error('@move ' + op.symbol + ': ' + op.toFile + ' already defines "' + op.symbol + '"; moving would create a duplicate definition.');
+    }
     // Bare names inside the moved item that resolve to siblings in the source file must not be captured by same-named
     // items already defined in the destination.
     const destTop = new Set(extractRustSymbols(files[op.toFile]).symbols.filter((s2) => !s2.ownerType && s2.name !== op.symbol).map((s2) => s2.name));
@@ -1437,6 +1456,27 @@ function applyRsMove(files, op) {
     if (et[q] && et[q].text !== 'pub') extracted = extracted.slice(0, et[q].start) + 'pub ' + extracted.slice(et[q].start);
   }
 
+  // Sibling items of the source module used by the moved item must be imported by its new home.
+  const siblingImports = [];
+  {
+    const fromModP2 = fileToModulePath(op.fromFile);
+    const toModP2 = fileToModulePath(op.toFile);
+    const sibs = new Map(parsed.symbols.filter((s2) => !s2.ownerType && s2.name !== op.symbol && s2.kind !== 'mod').map((s2) => [s2.name, s2]));
+    const bt2 = codeTokensOnly(tokenizeRust(extracted));
+    const destSrc = files[op.toFile] || '';
+    const destB = useBindingsOf(destSrc);
+    const wanted = (fromModP2 ? 'crate::' + fromModP2 + '::' : 'crate::');
+    for (let q = 0; q < bt2.length; q++) {
+      const nm = bt2[q].text;
+      if (bt2[q].type !== 'ident' || !sibs.has(nm) || siblingImports.includes(nm)) continue;
+      if (['.', '::'].includes(bt2[q - 1]?.text) || bt2[q + 1]?.text === '!' || fromModP2 === toModP2) continue;
+      if (destB.names.get(nm) === wanted + nm) continue;
+      if (!sibs.get(nm).isPub) throw new Error('@move ' + op.symbol + ': it uses private sibling "' + nm + '" of ' + op.fromFile + ', which would not be reachable from ' + op.toFile + '. Make it pub first.');
+      siblingImports.push(nm);
+    }
+    siblingImports.forEach((nm, ix) => { siblingImports[ix] = 'use ' + wanted + nm + ';'; });
+  }
+
   // Remove from source file cleanly
   const before = fromSrc.slice(0, sym.itemStart).replace(/\n{3,}$/, '\n\n');
   const after = fromSrc.slice(sym.itemEnd).replace(/^\n{2,}/, '\n');
@@ -1448,6 +1488,7 @@ function applyRsMove(files, op) {
   nextFiles[op.toFile] = prevTo
     ? prevTo.replace(/\s*$/, '') + '\n\n' + extracted + '\n'
     : extracted + '\n';
+  for (const u of siblingImports) nextFiles[op.toFile] = insertTopDecl(nextFiles[op.toFile], u);
 
   const fromMod = fileToModulePath(op.fromFile);
   const toMod = fileToModulePath(op.toFile);
@@ -1612,6 +1653,7 @@ export function runRustCompileCheck(files, opts = {}) {
 
     const useCargo = !!opts.cargoTomlPath && existsSync(opts.cargoTomlPath);
     let r;
+    let r2 = null;
     let compilerLabel;
 
     if (useCargo) {
@@ -1668,10 +1710,22 @@ export function runRustCompileCheck(files, opts = {}) {
         }
       );
       compilerLabel = tc.rustcVersion;
+      // A package may hold both `lib.rs` and `main.rs`: type-check the binary too (against the library as an extern crate).
+      const mainRel = join(dirname(entry), 'main.rs').replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!isBin && typeof files[mainRel] === 'string') {
+        const mainSrc = files[mainRel];
+        const ownMods = new Set([...mainSrc.matchAll(/\bmod\s+([A-Za-z_]\w*)/g)].map((m2) => m2[1]));
+        const cands = [...new Set([...mainSrc.matchAll(/\buse\s+([A-Za-z_]\w*)\s*::/g)].map((m2) => m2[1]))]
+          .filter((c) => !['std', 'core', 'alloc', 'crate', 'self', 'super'].includes(c) && !ownMods.has(c));
+        const libName = cands.length === 1 ? cands[0] : 'check';
+        const libMeta = join(work, `lib${libName}.rmeta`);
+        spawnSync('rustc', ['--edition', '2021', '--crate-type', 'lib', '--crate-name', libName, '--emit=metadata', '-o', libMeta, join(work, entry)], { cwd: work, encoding: 'utf8', timeout: 25000 });
+        r2 = spawnSync('rustc', ['--edition', '2021', '--crate-type', 'bin', '--crate-name', 'tsop_bin_check', '--error-format=json', '--emit=metadata', '--extern', `${libName}=${libMeta}`, '-o', join(work, 'check-bin.rmeta'), join(work, mainRel)], { cwd: work, encoding: 'utf8', timeout: 25000 });
+      }
     }
 
     const errors = [];
-    const lines = ((r.stdout || '') + '\n' + (r.stderr || '')).split(/\r?\n/).filter(Boolean);
+    const lines = ((r.stdout || '') + '\n' + (r.stderr || '') + (r2 ? '\n' + (r2.stdout || '') + '\n' + (r2.stderr || '') : '')).split(/\r?\n/).filter(Boolean);
     for (const line of lines) {
       if (!line.trim().startsWith('{')) continue;
       try {
@@ -1689,13 +1743,13 @@ export function runRustCompileCheck(files, opts = {}) {
       }
     }
 
-    if (r.status !== 0 && errors.length === 0) {
+    if ((r.status !== 0 || (r2 && r2.status !== 0)) && errors.length === 0) {
       const fallback = (r.stderr || r.stdout || 'rustc failed').trim().split('\n').slice(0, 5).join(' | ');
       errors.push(fallback);
     }
 
     return {
-      ok: r.status === 0 && errors.length === 0,
+      ok: r.status === 0 && (!r2 || r2.status === 0) && errors.length === 0,
       errorCount: errors.length,
       errors,
       compiler: compilerLabel,

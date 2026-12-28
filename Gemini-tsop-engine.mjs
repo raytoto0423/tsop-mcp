@@ -296,24 +296,41 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
     }
   }
   if (policy.forbidTsIgnore || policy.forbidExplicitAny) {
-    const addedLines = (diffInfo.diff || '')
-      .split('\n')
-      .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-      .map((l) => l.slice(1));
-    // AST-based detection of `any` type keywords (handles comments, multi-line annotations, tuples, generics).
-    const anyAstHit = policy.forbidExplicitAny && addedTextHasAnyKeyword(addedLines.join('\n'));
-    if (anyAstHit) violations.push('Policy forbidExplicitAny blocked added code: explicit `any` type keyword found.');
-    const strippedLines = stripCommentsAndStrings(addedLines.join('\n')).split('\n');
-    const commentOnly = keepOnlyComments(addedLines.join('\n'));
-    const commentLines = commentOnly == null ? null : commentOnly.split('\n');
-    for (let li = 0; li < addedLines.length; li++) {
-      const line = addedLines[li];
-      const code = strippedLines[li] ?? line;
-      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(commentLines ? (commentLines[li] ?? '') : line)) {
-        violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
-      }
-      if (policy.forbidExplicitAny && !anyAstHit && /(:\s*\(*\s*any\b|\(\s*any\s*\)|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(code)) {
-        violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
+    // V8-01/02: evaluate per file+hunk with the hunk's context lines so an unclosed template/comment fragment in one
+    // file cannot swallow another file's added lines, and an addition inside an existing block comment is seen as a comment.
+    const hunks = [];
+    let cur = null;
+    const dl = (diffInfo.diff || '').split('\n');
+    for (let i = 0; i < dl.length; i++) {
+      const l = dl[i];
+      if (l.startsWith('--- ') && (dl[i + 1] || '').startsWith('+++ ')) { cur = null; i++; continue; }
+      if (l.startsWith('@@')) { cur = { lines: [] }; hunks.push(cur); continue; }
+      if (l.startsWith('+')) {
+        if (!cur) { cur = { lines: [] }; hunks.push(cur); }
+        cur.lines.push({ text: l.slice(1), added: true });
+      } else if (l.startsWith(' ') && cur) cur.lines.push({ text: l.slice(1), added: false });
+    }
+    for (const h of hunks) {
+      const allText = h.lines.map((x) => x.text).join('\n');
+      const addedLines = h.lines.filter((x) => x.added).map((x) => x.text);
+      if (addedLines.length === 0) continue;
+      // AST-based detection of `any` type keywords (handles comments, multi-line annotations, tuples, generics).
+      const anyAstHit = policy.forbidExplicitAny && addedTextHasAnyKeyword(addedLines.join('\n'));
+      if (anyAstHit) violations.push('Policy forbidExplicitAny blocked added code: explicit `any` type keyword found.');
+      const strippedLines = stripCommentsAndStrings(allText).split('\n');
+      const commentOnly = keepOnlyComments(allText);
+      const commentLines = commentOnly == null ? null : commentOnly.split('\n');
+      for (let li = 0; li < h.lines.length; li++) {
+        if (!h.lines[li].added) continue;
+        const line = h.lines[li].text;
+        const code = strippedLines[li] ?? line;
+        const tsIgnoreRe = /@ts-(?:ignore|nocheck|expect-error)\b/;
+        if (policy.forbidTsIgnore && (tsIgnoreRe.test(commentLines ? (commentLines[li] ?? '') : line) || (/^\s*\*(?!\/)/.test(line) && tsIgnoreRe.test(line)))) {
+          violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
+        }
+        if (policy.forbidExplicitAny && !anyAstHit && /(:\s*\(*\s*any\b|\(\s*any\s*\)|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(code)) {
+          violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
+        }
       }
     }
   }
@@ -1473,6 +1490,8 @@ function findFunctionTargets(sf, funcName) {
 // ECMAScript IdentifierName (Unicode-aware): Hangul / CJK / accented identifiers are legal TypeScript.
 const TS_IDENT_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d]*$/u;
 
+const TS_RESERVED_WORDS = new Set(['break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'await', 'arguments', 'eval', 'undefined']);
+
 export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {}, session = null) {
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   if (!TS_IDENT_RE.test(newName.startsWith('#') ? newName.slice(1) : newName)) throw new Error(`Invalid identifier: ${newName}`);
@@ -1498,6 +1517,12 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
   if (!idNode) throw new Error(`Symbol not found: ${symbolName} in ${relFile}`);
   // ES private fields (`#x`) keep their `#`: renaming to a plain name would silently make them public.
   if (ts.isPrivateIdentifier(idNode) && !newName.startsWith('#')) newName = '#' + newName;
+  {
+    const p0 = idNode.parent, c0 = p0 && p0.parent;
+    const memberLike0 = p0 && p0.name === idNode && c0 && (ts.isClassLike(c0) || ts.isInterfaceDeclaration(c0) || ts.isObjectLiteralExpression(c0) || ts.isTypeLiteralNode(c0) || ts.isEnumDeclaration(c0));
+    // V8-15: a reserved word cannot be a binding name (members may use them as property names).
+    if (!memberLike0 && TS_RESERVED_WORDS.has(newName)) throw new Error(`Invalid identifier: ${newName} is a reserved word and cannot be used as a name for ${symbolName}.`);
+  }
 
   const editsByFile = new Map();
   const seenEdits = new Set();
@@ -1568,6 +1593,13 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
     })(rsf);
     // `import { x as localX }`: the renamed site is only the exported property name, it binds nothing locally.
     if (node.parent && ts.isImportSpecifier(node.parent) && node.parent.propertyName === node) continue;
+    // V8-11: member-name sites (`c.foo`, `foo() {}` in a class/interface, `{ foo: 1 }`) bind nothing in lexical scope,
+    // so an unrelated lexical variable named newName is not a collision (sibling members are checked separately).
+    {
+      const np = node.parent;
+      if (np && np.name === node && (ts.isPropertyAccessExpression(np) || ts.isPropertySignature(np) || ts.isMethodSignature(np) || ts.isMethodDeclaration(np) || ts.isPropertyDeclaration(np) || ts.isGetAccessorDeclaration(np) || ts.isSetAccessorDeclaration(np) || ts.isPropertyAssignment(np))) continue;
+      if (np && ts.isQualifiedName(np) && np.right === node) continue;
+    }
     for (const sym of checker.getSymbolsInScope(node, flags)) {
       if (sym.getName() !== newName || sym === oldSym) continue;
       const decls = sym.declarations || [];
@@ -1626,6 +1658,19 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
         }
         return seen;
       };
+      // V8-12/13/14: a sibling member already named newName (same static-ness) would be silently merged
+      // (get/set pairing, interface overloads) or collide (#a -> #b); TS only reports some of these.
+      {
+        const isStatM = (m) => (ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static) !== 0;
+        const oldMemberName = memberNameOf(par);
+        for (const m of container.members) {
+          if (m === par || ts.isConstructorDeclaration(m)) continue;
+          const mn = memberNameOf(m);
+          if (mn === newName && mn !== oldMemberName && isStatM(m) === isStatM(par)) {
+            throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: the same ${ts.isInterfaceDeclaration(container) ? 'interface' : 'class'} already declares a member named ${newName} (it would be silently merged/overloaded or collide).`);
+          }
+        }
+      }
       const cSym = symOf(container);
       const cAnc = ancestors(container);
       for (const psf of program.getSourceFiles()) {
@@ -1723,6 +1768,12 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
       sigParamDecl = `${prm.name.text}?${ty}`;
     } else if (prm.initializer) {
       sigParamDecl = null; // destructured with default: cannot express on a body-less signature
+    }
+  }
+  // V8-18: a parameter appended after a rest parameter is a syntax error (TS1014) — refuse instead of emitting it.
+  for (const fn of decls) {
+    if (fn.parameters.length && fn.parameters[fn.parameters.length - 1].dotDotDotToken) {
+      throw new Error(`@addparam cannot safely add a parameter to ${funcName}: it ends with a rest parameter (...${fn.parameters[fn.parameters.length - 1].name.getText(sf)}), and a parameter cannot follow a rest parameter. Use @replace or reorder by hand.`);
     }
   }
   for (const fn of decls) {
@@ -1876,7 +1927,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
   }
   {
     const pn = realParams(impl)[paramIdx];
-    if (pn.initializer && (hasEffect(pn.initializer) || mayRunUserCode(pn.initializer))) throw new Error(`@dropparam cannot drop ${paramName}: its default value has side effects or may run user code (getter/call/coercion)`);
+    if (pn.initializer && (hasEffect(pn.initializer) || mayRunUserCode(pn.initializer) || hasHiddenEvaluation(pn.initializer))) throw new Error(`@dropparam cannot drop ${paramName}: its default value has side effects or may run user code (getter/call/coercion)`);
     if (ts.canHaveModifiers(pn) && (ts.getModifiers(pn) || []).length > 0) throw new Error(`@dropparam cannot drop ${paramName}: it is a parameter property (declares a class field), so dropping it would remove the property`);
     if (ts.isIdentifier(pn.name)) {
       const used = (service.findReferences(vp, pn.name.getStart(sf)) || []).some((sym) => sym.references.some((r) => !r.isDefinition));
@@ -1896,7 +1947,10 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
     const ps = realParams(fn);
     if (paramIdx >= ps.length) continue;
     const p = ps[paramIdx];
-    if (ps.length === 1) {
+    if (ps.length === 1 && ts.isArrowFunction(fn) && fn.parameters.length === 1 && !/^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\)/.test(filesMap[relFile].slice(p.getEnd()).replace(/^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*,/, ''))) {
+      // V8-16: unparenthesized single-parameter arrow (`x => 42`): the parameter list needs its own `()`.
+      addEdit(relFile, p.getStart(sf), p.getEnd(), '()');
+    } else if (ps.length === 1) {
       addEdit(relFile, p.getStart(sf), fn.parameters.length === 1 && fn.parameters.hasTrailingComma ? fn.parameters.end : p.getEnd(), '');
     } else if (paramIdx === ps.length - 1) {
       const prev = ps[paramIdx - 1];
@@ -2363,6 +2417,30 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   }
   if (toRel.split('/').some((seg) => { const l = seg.toLowerCase().replace(/[. ]+$/, ''); return seg === '..' || l === '.git' || l === '.tsop' || l === 'node_modules'; })) {
     throw new Error(`@move destination "${toRel}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
+  }
+  // V8-20: absolute destinations (`/x.ts`, `C:/x.ts`, `\\x.ts`) would escape the project root.
+  if (/^[\\/]/.test(toRel) || /^[A-Za-z]:/.test(toRel) || isAbsolute(toRel)) {
+    throw new Error(`@move destination "${toRel}" is an absolute path; use a project-relative path.`);
+  }
+  // V8-19: a dynamic import()/require() of the source module reads the moved symbol off the module object at runtime;
+  // static analysis cannot rewrite that, so refuse instead of breaking it silently.
+  {
+    const vfsAll = new Set(Object.keys(filesMap).map(toVPath));
+    const fromV = toVPath(fromRel);
+    for (const [k, src] of Object.entries(filesMap)) {
+      if (typeof src !== 'string' || !/\b(?:import|require)\s*\(/.test(src) || !/\.[cm]?[jt]sx?$/i.test(k)) continue;
+      const dsf = ts.createSourceFile(k, src, ts.ScriptTarget.ESNext, true);
+      let bad = false;
+      (function walk(n) {
+        if (bad) return;
+        if (ts.isCallExpression(n) && n.arguments.length >= 1 && ts.isStringLiteralLike(n.arguments[0]) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === 'require'))) {
+          const r = resolveAnySpecVPath(toVPath(k), n.arguments[0].text, vfsAll, extraOpts || {});
+          if (r === fromV) bad = true;
+        }
+        ts.forEachChild(n, walk);
+      })(dsf);
+      if (bad) throw new Error(`@move cannot safely move ${symbolName}: ${k} loads ${fromRel} through a dynamic import()/require(), so its consumers of ${symbolName} cannot be rewritten. Move it by hand or convert to a static import first.`);
+    }
   }
   for (const k of Object.keys(filesMap)) {
     if (k !== toRel && k.toLowerCase() === toRel.toLowerCase()) {
@@ -2995,7 +3073,7 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
 // Parses "@addparam FILE FUNC (param decl) [call:EXPR]" with a balanced-paren scan so types like
 // "cb: (n: number) => number" survive. Returns [line, file, func, param, call?] or null.
 function parseAddParamLine(line) {
-  const head = line.match(/^@addparam\s+(\S+)\s+([\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d.]*)\s*\(/u);
+  const head = line.match(/^@addparam\s+(\S+)\s+([\p{ID_Start}_$#][\p{ID_Continue}$#\u200c\u200d.]*)\s*\(/u);
   if (!head) return null;
   const open = head[0].length - 1;
   let depth = 0, q = null, end = -1;
@@ -3012,7 +3090,16 @@ function parseAddParamLine(line) {
     if (q) { if (c === '\\') k++; else if (c === q) q = null; continue; }
     if (c === '"' || c === "'") { q = c; continue; }
     if (c === '`') { tplSt.push('`'); continue; }
-    if (c === '}' && tplTop === '${') { tplSt.pop(); continue; }
+    if (tplTop === '${' || tplTop === '{') {
+      if (c === '{') { tplSt.push('{'); continue; }
+      if (c === '}') { tplSt.pop(); continue; }
+    }
+    if (c === '/' && line[k + 1] === '*') {
+      const ce = line.indexOf('*/', k + 2);
+      if (ce < 0) return null;
+      k = ce + 1;
+      continue;
+    }
     if (c === '/' && depth > 0 && line[k + 1] !== '/' && line[k + 1] !== '*') {
       // Regex literal (after an operator, `(`, `,`, `:` or `return`): skip it, including character classes.
       if (/(?:[=(,:?!&|>+\-*%<~;{[]|\breturn|\btypeof)\s*$/.test(line.slice(0, k))) {
@@ -3055,7 +3142,7 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
     let line = lines[i].trim();
     if (!line || line.startsWith('//') || line.startsWith('#')) continue;
     // Trailing `// note` on literal-free op lines is a comment, not part of the op.
-    if (/^@(rename|dropparam|move|organize)\s/.test(line)) line = line.replace(/\s+\/\/.*$/, '').trim();
+    if (/^@(rename|dropparam|move|organize|reorderparam|replace)\s/.test(line)) line = line.replace(/\s+\/\/.*$/, '').trim();
 
     let m;
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
