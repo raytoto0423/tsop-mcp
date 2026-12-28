@@ -152,7 +152,7 @@ const TOOLS = [
       projectDir: P.projectDir,
       mode: { type: 'string', enum: ['verify', 'generate', 'verify_all', 'keygen'], default: 'verify' },
       txId: { type: 'string', description: 'verify/generate; default latest.' },
-      receiptPath: { type: 'string', description: 'verify: external receipt JSON.' },
+      receiptPath: { type: 'string', description: 'verify: receipt JSON path inside projectDir (paths outside the project are refused).' },
       writeFile: { type: 'boolean', default: false, description: 'generate: save receipt.' },
       sign: { type: 'boolean', default: false, description: 'generate: sign with local key.' },
       requireSignature: { type: 'boolean', default: false, description: 'verify/verify_all: require valid signature.' },
@@ -380,7 +380,7 @@ function handleToolCall(name, rawArgs = {}) {
       if (typeof args.paramDecl === 'string' && /(^|[\s)])call:/.test(args.paramDecl)) {
         throw new Error('Invalid argument "paramDecl": must not contain "call:" (use callArg).');
       }
-      for (const k of ['oldName', 'newName', 'funcName', 'paramName', 'symbol']) {
+      for (const k of ['file', 'fromFile', 'toFile', 'oldName', 'newName', 'funcName', 'paramName', 'symbol']) {
         const v = args[k];
         if (typeof v === 'string' && /[\s>]|->/.test(v)) {
           throw new Error(`Invalid argument "${k}": must not contain whitespace or "->".`);

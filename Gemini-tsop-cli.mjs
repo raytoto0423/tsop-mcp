@@ -63,6 +63,45 @@ const PKG_VERSION = (() => {
   }
 })();
 
+// Expand literal "\\n" separators in inline --ops, but keep "\\n" that sits inside a quoted string literal
+// (e.g. `(sep: string = "\\n")`). A quote that never closes is treated as an ordinary character.
+function expandInlineNewlines(text) {
+  const ignore = new Set();
+  for (let guard = 0; guard < 64; guard++) {
+    let out = '';
+    let q = null;
+    let qStart = -1;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) {
+        if (c === '\\' && i + 1 < text.length) {
+          out += c + text[i + 1];
+          i++;
+          continue;
+        }
+        out += c;
+        if (c === q) q = null;
+        continue;
+      }
+      if ((c === '"' || c === "'" || c === '`') && !ignore.has(i)) {
+        q = c;
+        qStart = i;
+        out += c;
+        continue;
+      }
+      if (c === '\\' && text[i + 1] === 'n') {
+        out += '\n';
+        i++;
+        continue;
+      }
+      out += c;
+    }
+    if (!q) return out;
+    ignore.add(qStart);
+  }
+  return text.replace(/\\n/g, '\n');
+}
+
 function printHelp() {
   console.log(`TS-Op CLI & MCP Server (v${PKG_VERSION} · engine v${ENGINE_VERSION}) — Op-Protocol v${OP_PROTOCOL_VERSION} (TS-Op + Py-Op + Rs-Op)
 Usage:
@@ -400,7 +439,7 @@ async function runCli() {
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
         // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
-        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
+        if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res =
           subCmd === 'plan'
             ? planRustTransactionOnDisk(dir, ops, { subDir: flags.sub })
@@ -451,7 +490,7 @@ async function runCli() {
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
         // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
-        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
+        if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res =
           subCmd === 'plan'
             ? defaultRegistry.planPolyglot(dir, ops, { language: flags.lang || 'auto', subDir: flags.sub })
@@ -488,7 +527,7 @@ async function runCli() {
         if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
         if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
         // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
-        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
+        if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
         const res = subCmd === 'plan'
           ? planPythonTransactionOnDisk(dir, ops, { subDir: flags.sub })
           : executePythonTransactionOnDisk(dir, ops, {
@@ -573,7 +612,7 @@ async function runCli() {
       if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
       if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
       // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
-        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
+        if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
       const res = await tryDaemonOrDirect(
         !!flags.daemon,
         dir,
@@ -651,7 +690,7 @@ async function runCli() {
       if (!ops && flags.file) ops = readFileSync(flags.file, 'utf8');
       if (!ops) throw new Error('Provide --ops "<commands>" or --file <path>');
       // Only expand literal \\n escapes for inline --ops that contain no real newline; file contents are taken verbatim.
-        if (!opsFromFile && !ops.includes('\n')) ops = ops.replace(/\\n/g, '\n');
+        if (!opsFromFile && !ops.includes('\n')) ops = expandInlineNewlines(ops);
       const res = await tryDaemonOrDirect(
         !!flags.daemon,
         dir,
@@ -693,6 +732,7 @@ async function runCli() {
         outPath: flags.out,
         sign: !!flags.sign,
         privateKeyPath: flags.privkey,
+        allowExternalPaths: true,
       });
       if (!res.ok) {
         if (flags.json) console.log(JSON.stringify(res, null, 2));
@@ -717,6 +757,7 @@ async function runCli() {
         const res = verifyAllReceipts(dir, {
           typecheck: !!flags.typecheck,
           publicKeyPath: flags.pubkey,
+          allowExternalPaths: true,
           requireSignature: !!flags['require-signature'],
         });
         if (flags.md) console.log(res.markdownSummary || res.message);
@@ -729,6 +770,7 @@ async function runCli() {
           receiptPath: flags.receipt,
           typecheck: !!flags.typecheck,
           publicKeyPath: flags.pubkey,
+          allowExternalPaths: true,
           requireSignature: !!flags['require-signature'],
         });
         if (flags.json) {

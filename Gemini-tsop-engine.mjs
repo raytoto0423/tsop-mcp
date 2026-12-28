@@ -124,8 +124,12 @@ export function loadPolicy(absRoot, overrides = {}) {
   if (existsSync(cfgPath)) {
     try {
       fileCfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    } catch {
-      // ignore malformed config
+    } catch (e) {
+      // Fail closed: a malformed policy file must not silently disable every guardrail.
+      throw new Error(`.tsoprc.json is malformed and cannot be parsed (${e.message}). Fix or remove it before running TS-Op.`);
+    }
+    if (!fileCfg || typeof fileCfg !== 'object' || Array.isArray(fileCfg)) {
+      throw new Error('.tsoprc.json must contain a JSON object.');
     }
   }
   const merged = {
@@ -195,6 +199,17 @@ export function resolveContainedSubDir(absRoot, subDir, label = 'subDir') {
   return full;
 }
 
+// User-supplied file paths (receipt out/in, key files) must stay inside the project unless the caller (local CLI) opts out.
+export function containUserPath(absRoot, p, label, allowExternal = false) {
+  const full = resolve(absRoot, String(p));
+  if (allowExternal) return full;
+  const rel = relative(resolve(absRoot), full);
+  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(`${label} "${p}" escapes the project root.`);
+  }
+  return full;
+}
+
 export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') {
   const violations = [];
   if (typeof policy.maxChangedFiles === 'number' && changedFiles.length > policy.maxChangedFiles) {
@@ -207,7 +222,7 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
     const pre = pathPrefix ? String(pathPrefix).replace(/\\/g, '/').replace(/\/+$/, '') + '/' : '';
     for (const rel of changedFiles) {
       for (const m of matchers) {
-        if (globMatch(m.pattern, rel) || (pre && globMatch(m.pattern, pre + rel))) {
+        if (globMatch(m.pattern, rel) || (pre && globMatch(m.pattern, pre + rel)) || globMatch(String(m.pattern).toLowerCase(), String(rel).toLowerCase()) || (pre && globMatch(String(m.pattern).toLowerCase(), (pre + rel).toLowerCase()))) {
           violations.push(`File "${rel}" is protected by policy pattern "${m.pattern}".`);
         }
       }
@@ -219,10 +234,10 @@ export function evaluatePolicy(policy, diffInfo, changedFiles, pathPrefix = '') 
       .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
       .map((l) => l.slice(1));
     for (const line of addedLines) {
-      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck)\b/.test(line)) {
+      if (policy.forbidTsIgnore && /@ts-(?:ignore|nocheck|expect-error)\b/.test(line)) {
         violations.push(`Policy forbidTsIgnore blocked added line: ${line.trim().slice(0, 80)}`);
       }
-      if (policy.forbidExplicitAny && /(:\s*any\b|\bas\s+any\b|<any>)/.test(line)) {
+      if (policy.forbidExplicitAny && /(:\s*any\b|\bas\s+any\b|<\s*any\s*>|<[^>\n]*[,<|&]\s*any\s*[,>|&\[]|\|\s*any\b|\bany\s*\||&\s*any\b|\bany\s*&|\bany\s*\[\])/.test(line)) {
         violations.push(`Policy forbidExplicitAny blocked added line: ${line.trim().slice(0, 80)}`);
       }
     }
@@ -1418,7 +1433,7 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
             ts.forEachChild(x, find);
           }
         })(rsf);
-        const exportSpec = n && n.parent && ts.isExportSpecifier(n.parent) && n.parent.parent.parent.moduleSpecifier;
+        const exportSpec = n && n.parent && ts.isExportSpecifier(n.parent);
         if (exportSpec) queue.push({ fileName: loc.fileName, pos: loc.textSpan.start });
       }
       if (seenEdits.has(ekey)) continue;
@@ -1480,6 +1495,11 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
     const par = idNode.parent;
     const container = par && par.parent;
     const isMemberLike = par && par.name === idNode && container && (ts.isClassDeclaration(container) || ts.isClassExpression(container) || ts.isInterfaceDeclaration(container) || ts.isObjectLiteralExpression(container) || ts.isTypeLiteralNode(container));
+    const isStaticMember = isMemberLike && ts.isClassLike(container) && (ts.getCombinedModifierFlags(par) & ts.ModifierFlags.Static) !== 0;
+    const FN_STATIC = new Set(['name', 'length', 'call', 'apply', 'bind', 'prototype', 'caller', 'arguments']);
+    if (isStaticMember && FN_STATIC.has(newName) && symbolName.split('.').pop() !== newName) {
+      throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: static member "${newName}" would shadow Function.prototype / class metadata. Choose a different name.`);
+    }
     if (isMemberLike && IMPLICIT.has(newName) && !IMPLICIT.has(symbolName.split('.').pop())) {
       throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: "${newName}" is invoked implicitly by the JS runtime (e.g. String(x), JSON.stringify, await) and would change behavior. Choose a different name.`);
     }
@@ -1568,19 +1588,41 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
       if (clash) throw new Error(`@addparam: name "${newNames.join(', ')}" is already used inside ${funcName}; the new parameter would shadow an outer variable. Pick another name.`);
     }
   }
+  const hasCallArg = !!(defaultCallArg && defaultCallArg !== '_');
+  if (hasCallArg) {
+    for (const fn of decls) {
+      if (bodyUsesArguments(fn)) throw new Error(`@addparam cannot safely add a call argument: ${funcName} reads \`arguments\` (arguments.length / indexing would change). Use call:_ or rewrite the function first.`);
+    }
+  }
+  // Overload signatures / ambient declarations cannot carry an initializer (TS2371): make the parameter optional instead.
+  let sigParamDecl = paramDecl;
+  {
+    const psf2 = ts.createSourceFile('__p2.ts', `function __f(${paramDecl}) {}`, ts.ScriptTarget.ESNext, true);
+    const prm = psf2.statements[0].parameters[0];
+    if (prm.initializer && ts.isIdentifier(prm.name)) {
+      const txt = psf2.text;
+      const ty = prm.type ? `: ${txt.slice(prm.type.getStart(psf2), prm.type.getEnd())}` : '';
+      sigParamDecl = `${prm.name.text}?${ty}`;
+    } else if (prm.initializer) {
+      sigParamDecl = null; // destructured with default: cannot express on a body-less signature
+    }
+  }
   for (const fn of decls) {
+    const isSigOnly = !fn.body && (ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn) || ts.isConstructorDeclaration(fn));
+    const pd = isSigOnly ? sigParamDecl : paramDecl;
+    if (pd === null) throw new Error('@addparam: a destructured parameter with a default cannot be added to a function that has overload signatures.');
     if (fn.parameters.length === 0) {
       // NodeArray.pos sits right after the "(" token, so comments/type-parameter text cannot mislead us.
       const at = fn.parameters.pos;
-      addEdit(relFile, at, at, paramDecl);
+      addEdit(relFile, at, at, pd);
     } else {
       const last = fn.parameters[fn.parameters.length - 1];
       const afterLast = filesMap[relFile].slice(last.getEnd()).replace(/^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*/, '');
       if (ts.isArrowFunction(fn) && fn.parameters.length === 1 && afterLast.startsWith('=>') && !(ts.isIdentifier(last.name) === false)) {
         // `x => ...` has no parentheses: wrap the parameter list
-        addEdit(relFile, last.getStart(sf), last.getEnd(), `(${filesMap[relFile].slice(last.getStart(sf), last.getEnd())}, ${paramDecl})`);
+        addEdit(relFile, last.getStart(sf), last.getEnd(), `(${filesMap[relFile].slice(last.getStart(sf), last.getEnd())}, ${pd})`);
       } else {
-        addEdit(relFile, last.getEnd(), last.getEnd(), `, ${paramDecl}`);
+        addEdit(relFile, last.getEnd(), last.getEnd(), `, ${pd}`);
       }
     }
   }
@@ -1910,7 +1952,11 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
                 else if (p && (ts.isForInStatement(p) || ts.isForOfStatement(p)) && p.initializer === c) written = true;
               }
               if (written) return;
-              if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && ts.isIdentifier(n.operand) && n.operand.text === a.text) written = true;
+              if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) {
+                let o = n.operand;
+                while (ts.isParenthesizedExpression(o) || ts.isNonNullExpression(o) || ts.isAsExpression(o) || ts.isTypeAssertionExpression(o) || ts.isSatisfiesExpression(o)) o = o.expression;
+                if (ts.isIdentifier(o) && o.text === a.text) written = true;
+              }
               ts.forEachChild(n, w);
             })(rSf);
             return !written;
@@ -2105,6 +2151,20 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     }
   }
   if (!movedStmts.length) throw new Error(`Symbol not found for @move: ${symbolName} in ${fromRel}`);
+  for (const st of movedStmts) {
+    if (st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) {
+      throw new Error(`@move cannot safely move ${symbolName}: it is a default export of ${fromRel} (importers use default-import syntax). Convert it to a named export first.`);
+    }
+  }
+  // Names declared inside the moved code itself (params, locals, nested functions) are not free references.
+  const movedLocalNames = new Set();
+  const collectLocals = (n) => {
+    if ((ts.isParameter(n) || ts.isVariableDeclaration(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name)) movedLocalNames.add(n.name.text);
+    else if ((ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isClassExpression(n)) && n.name && !movedStmts.includes(n)) movedLocalNames.add(n.name.text);
+    else if (ts.isCatchClause(n) && n.variableDeclaration && ts.isIdentifier(n.variableDeclaration.name)) movedLocalNames.add(n.variableDeclaration.name.text);
+    ts.forEachChild(n, collectLocals);
+  };
+  for (const st of movedStmts) ts.forEachChild(st, collectLocals);
 
   const extStyle = detectImportExtStyle(filesMap, fromRel);
   const vfsLookup = new Set(Object.keys(filesMap).map(toVPath));
@@ -2276,6 +2336,36 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     if (movedRefs.has(dn) && fromImports.has(dn)) {
       throw new Error(`@move conflict: ${toRel} already declares ${dn}, which the moved code imports from another module`);
     }
+    if (movedRefs.has(dn) && !movedLocalNames.has(dn)) {
+      throw new Error(`@move conflict: ${toRel} already declares "${dn}", which the moved code references from ${fromRel} (global or helper). Moving would silently rebind it.`);
+    }
+  }
+  for (const bn of boundInTo) {
+    if (movedRefs.has(bn) && !fromImports.has(bn) && !movedLocalNames.has(bn)) {
+      throw new Error(`@move conflict: ${toRel} imports "${bn}", but the moved code uses a different "${bn}" (global or local helper of ${fromRel}). Moving would silently rebind it.`);
+    }
+  }
+  // Circular-import guard: the destination would import helpers from the origin while the origin imports the moved symbol back.
+  // If either side touches the other at module-evaluation time (outside any function body) the cycle crashes (TDZ / undefined).
+  if (helpersToExportInFrom.size && fromStillUsesMoved) {
+    const evalTimeRefs = (nodes, names) => {
+      const hit = new Set();
+      const visit = (n) => {
+        if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return;
+        if (ts.isIdentifier(n) && names.has(n.text)) {
+          const par = n.parent;
+          if (!(par && ts.isPropertyAccessExpression(par) && par.name === n)) hit.add(n.text);
+        }
+        ts.forEachChild(n, visit);
+      };
+      for (const nd of nodes) visit(nd);
+      return hit;
+    };
+    const originEval = evalTimeRefs(remainingStmts.filter((st) => !ts.isFunctionDeclaration(st)), new Set([symbolName]));
+    const movedEval = evalTimeRefs(movedStmts.filter((st) => !ts.isFunctionDeclaration(st)), helpersToExportInFrom);
+    if (originEval.size || movedEval.size) {
+      throw new Error(`@move cannot safely move ${symbolName}: it would create a circular import between ${fromRel} and ${toRel} that is evaluated at module load time (${[...originEval, ...movedEval].join(', ')}). Move the shared helpers first or break the cycle.`);
+    }
   }
   const checkBoundConflict = (name, lineSpec, lineTypeOnly) => {
     const info = boundInfo.get(name);
@@ -2381,7 +2471,13 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
 
         if (!st.exportClause) {
           // `export * from './fromFile'` barrel! Add explicit re-export from toRel so public API doesn't break
-          if (!src.includes(`from '${newSpec}'`) && !src.includes(`from "${newSpec}"`)) {
+          const alreadyExposed = sf.statements.some((o) => {
+            if (!ts.isExportDeclaration(o) || !o.moduleSpecifier || !ts.isStringLiteral(o.moduleSpecifier)) return false;
+            if (resolveAnySpecVPath(toVPath(rel), o.moduleSpecifier.text, vfsLookup, extraOpts) !== toVPath(toRel)) return false;
+            if (!o.exportClause) return true;
+            return ts.isNamedExports(o.exportClause) && o.exportClause.elements.some((el) => (el.propertyName ? el.propertyName.text : el.name.text) === symbolName && el.name.text === symbolName);
+          });
+          if (!alreadyExposed) {
             const expKind = isTypeOnlyMoved ? 'export type' : 'export';
             addEdit(rel, st.getEnd(), st.getEnd(), `\n${expKind} { ${symbolName} } from '${newSpec}';`);
           }
@@ -2483,6 +2579,25 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
         if (m.name && getMemberNameText(m.name, sf) === memberName) {
           // Overloaded member: the replacement targets the implementation (the one with a body), not the first signature.
           const same = st.members.filter((x) => x.name && getMemberNameText(x.name, sf) === memberName);
+          const accessors = same.filter((x) => ts.isGetAccessorDeclaration(x) || ts.isSetAccessorDeclaration(x));
+          if (accessors.length > 1 && accessors.length === same.length) {
+            // get/set pair: replace the whole pair, and require the new code to redefine every accessor kind it removes.
+            const idxs = same.map((x) => st.members.indexOf(x));
+            if (Math.max(...idxs) - Math.min(...idxs) + 1 !== same.length) {
+              throw new Error(`@replace cannot safely replace ${symbolName}: its getter and setter are not adjacent. Replace the whole class or reorder them first.`);
+            }
+            const psf = ts.createSourceFile('__r.ts', `class __R {\n${newCode}\n}`, ts.ScriptTarget.ESNext, true);
+            const pcls = psf.statements[0];
+            const newKinds = new Set((pcls && ts.isClassDeclaration(pcls) ? pcls.members : []).filter((x) => x.name && getMemberNameText(x.name, psf) === memberName).map((x) => x.kind));
+            for (const a of accessors) {
+              if (!newKinds.has(a.kind)) {
+                throw new Error(`@replace cannot safely replace ${symbolName}: it is a get/set pair and the new code does not define the ${ts.isGetAccessorDeclaration(a) ? 'getter' : 'setter'} (it would be silently deleted). Provide both accessors.`);
+              }
+            }
+            start = Math.min(...same.map((x) => x.getStart(sf)));
+            end = Math.max(...same.map((x) => x.getEnd()));
+            break;
+          }
           const target = same.find((x) => x.body) || same[0];
           start = target.getStart(sf);
           end = target.getEnd();
@@ -3436,7 +3551,16 @@ export function registerTrustedKey(rootDir, opts = {}) {
 export function revokeTrustedKey(rootDir, keyId, reason = 'revoked by administrator') {
   const absRoot = resolve(rootDir);
   const store = loadTrustStore(absRoot);
-  const entry = store.keys.find((k) => k.keyId === keyId || k.keyId.startsWith(keyId));
+  const wanted = typeof keyId === 'string' ? keyId.trim() : '';
+  if (wanted.length < 8) {
+    return { ok: false, error: 'revokeTrustedKey requires a key id (or an unambiguous prefix of at least 8 characters).' };
+  }
+  const exact = store.keys.filter((k) => k.keyId === wanted);
+  const matches = exact.length ? exact : store.keys.filter((k) => String(k.keyId).startsWith(wanted));
+  if (matches.length > 1) {
+    return { ok: false, error: `Key prefix "${wanted}" is ambiguous (${matches.length} keys match); use a longer prefix.` };
+  }
+  const entry = matches[0];
   if (!entry) {
     return { ok: false, error: `Key "${keyId}" not found in trust store.` };
   }
@@ -3491,8 +3615,15 @@ export function verifyReceiptSignature(payload, signatureObj, publicKeyPem) {
 }
 
 export function generateReceipt(rootDir, opts = {}) {
-  const { txId, writeFile = false, outPath, sign = false, privateKeyPem, privateKeyPath } = opts;
+  const { txId, writeFile = false, sign = false, privateKeyPem, allowExternalPaths = false } = opts;
+  let { outPath, privateKeyPath } = opts;
   const absRoot = resolve(rootDir);
+  try {
+    if (outPath) outPath = containUserPath(absRoot, outPath, 'outPath', allowExternalPaths);
+    if (privateKeyPath) privateKeyPath = containUserPath(absRoot, privateKeyPath, 'privateKeyPath', allowExternalPaths);
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
   const policy = loadPolicy(absRoot);
   const journalFile = getJournalFile(absRoot, policy);
   const all = readJournalEntries(journalFile);
@@ -3606,15 +3737,26 @@ export function verifyReceipt(rootDir, opts = {}) {
     receiptObj,
     typecheck = false,
     publicKeyPem,
-    publicKeyPath,
     requireSignature = false,
     precomputedTypecheck = null,
+    allowExternalPaths = false,
   } = opts;
+  let { publicKeyPath } = opts;
   const absRoot = resolve(rootDir);
+  try {
+    if (publicKeyPath) publicKeyPath = containUserPath(absRoot, publicKeyPath, 'publicKeyPath', allowExternalPaths);
+  } catch (e) {
+    return { ok: false, status: 'INVALID', error: e.message };
+  }
 
   let receipt = receiptObj || null;
   if (!receipt && receiptPath) {
-    const absReceipt = resolve(receiptPath);
+    let absReceipt;
+    try {
+      absReceipt = containUserPath(absRoot, receiptPath, 'receiptPath', allowExternalPaths);
+    } catch (e) {
+      return { ok: false, status: 'INVALID', error: e.message };
+    }
     if (!existsSync(absReceipt)) {
       return { ok: false, status: 'NOT_FOUND', error: `Receipt file not found: ${absReceipt}` };
     }
@@ -3629,6 +3771,9 @@ export function verifyReceipt(rootDir, opts = {}) {
     receipt = gen.receipt;
   }
 
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+    return { ok: false, status: 'INVALID', txId: null, error: 'Receipt must be a JSON object.' };
+  }
   const { receiptHash, signature, ...payload } = receipt;
   const expectedHash = computeReceiptHash(payload);
   if (!receiptHash || receiptHash !== expectedHash) {
@@ -3658,6 +3803,7 @@ export function verifyReceipt(rootDir, opts = {}) {
     }
     resolvedPubPem = readFileSync(resolve(publicKeyPath), 'utf8');
   } else if (!resolvedPubPem && (requireSignature || signature)) {
+    const trustStorePresent = existsSync(getTrustStorePath(absRoot));
     // 1. Consult Enterprise Trust Store (.tsop/trusted-keys.json) by signature.keyId
     if (signature?.keyId) {
       const trustStore = loadTrustStore(absRoot);
@@ -3689,8 +3835,20 @@ export function verifyReceipt(rootDir, opts = {}) {
         };
       }
     }
-    // 2. Fallback to env var or default single key (.tsop/keys/tsop.pub.pem)
-    if (!resolvedPubPem) {
+    // 2. Fallback to env var or default single key (.tsop/keys/tsop.pub.pem) — ONLY when no org trust store
+    //    exists. Once a trust store is present it is the sole authority; an unlisted key is never trusted.
+    if (!resolvedPubPem && trustStorePresent) {
+      if (signature) {
+        return {
+          ok: false,
+          status: 'INVALID_SIGNATURE',
+          txId: receipt.txId,
+          receiptHash,
+          signatureStatus: 'UNTRUSTED',
+          error: `Signing key ${signature.keyId || '(unknown)'} is not listed in the org trust store (.tsop/trusted-keys.json).`,
+        };
+      }
+    } else if (!resolvedPubPem) {
       const defaultPub = join(absRoot, '.tsop', 'keys', 'tsop.pub.pem');
       if (process.env.TSOP_PUBLIC_KEY) {
         resolvedPubPem = process.env.TSOP_PUBLIC_KEY.replace(/\\n/g, '\n');
@@ -3750,8 +3908,18 @@ export function verifyReceipt(rootDir, opts = {}) {
         signatureStatus: 'UNCHECKED',
         error: 'Signature required but no public key found (.tsop/keys/tsop.pub.pem or --pubkey).',
       };
-    } else {
+    } else if (opts.allowUnverifiedSignature) {
       signatureStatus = 'UNCHECKED';
+    } else {
+      // A receipt that carries a signature we cannot verify must not be reported as VERIFIED.
+      return {
+        ok: false,
+        status: 'INVALID_SIGNATURE',
+        txId: receipt.txId,
+        receiptHash,
+        signatureStatus: 'UNCHECKED',
+        error: 'Receipt carries a signature but no trusted public key is available to verify it (.tsop/keys/tsop.pub.pem, trust store, or --pubkey).',
+      };
     }
   } else if (requireSignature) {
     return {
@@ -3783,8 +3951,17 @@ export function verifyReceipt(rootDir, opts = {}) {
   const fileResults = [];
   const drifts = [];
 
+  if (receipt.changedFiles != null && !Array.isArray(receipt.changedFiles)) {
+    return { ok: false, status: 'INVALID', txId: receipt.txId, signatureStatus, error: 'receipt.changedFiles must be an array.' };
+  }
   for (const rel of receipt.changedFiles || []) {
-    const full = join(scanRoot, rel);
+    let full;
+    try {
+      if (typeof rel !== 'string' || !rel || rel.includes('\0')) throw new Error('invalid path');
+      full = resolveContainedSubDir(scanRoot, rel, 'receipt.changedFiles entry');
+    } catch (e) {
+      return { ok: false, status: 'INVALID', txId: receipt.txId, signatureStatus, error: `Receipt changedFiles entry ${JSON.stringify(rel)} escapes the project root or is invalid.` };
+    }
     const expectedFileHash = receipt.afterHashes?.[rel];
     if (!existsSync(full)) {
       drifts.push({ file: rel, reason: 'missing_on_disk' });
@@ -3853,9 +4030,15 @@ export function verifyAllReceipts(rootDir, opts = {}) {
     publicKeyPem,
     publicKeyPath,
     requireSignature = false,
+    allowExternalPaths = false,
   } = opts;
   const absRoot = resolve(rootDir);
-  const dir = receiptsDir ? resolve(receiptsDir) : join(absRoot, '.tsop', 'receipts');
+  let dir;
+  try {
+    dir = receiptsDir ? containUserPath(absRoot, receiptsDir, 'receiptsDir', allowExternalPaths) : join(absRoot, '.tsop', 'receipts');
+  } catch (e) {
+    return { ok: false, status: 'INVALID', totalReceipts: 0, verifiedCount: 0, failedCount: 1, signedCount: 0, results: [], error: e.message, message: e.message };
+  }
   if (!existsSync(dir)) {
     return {
       ok: true,
@@ -3904,12 +4087,32 @@ export function verifyAllReceipts(rootDir, opts = {}) {
       continue;
     }
 
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      failedCount++;
+      results.push({ file: relative(absRoot, fp).replace(/\\/g, '/'), ok: false, status: 'INVALID', error: 'Receipt must be a JSON object.' });
+      continue;
+    }
+    if (parsed.subDir != null) {
+      try {
+        resolveContainedSubDir(absRoot, parsed.subDir, 'receipt.subDir');
+      } catch (e) {
+        failedCount++;
+        results.push({ file: relative(absRoot, fp).replace(/\\/g, '/'), ok: false, status: 'INVALID', txId: parsed.txId || null, error: e.message });
+        continue;
+      }
+    }
     let preTc = null;
     if (typecheck && (parsed.language || 'typescript') === 'typescript') {
       const subKey = parsed.subDir || '__root__';
       if (!tcCache.has(subKey)) {
-        const proj = loadProjectFromDisk(absRoot, { subDir: parsed.subDir || undefined });
-        tcCache.set(subKey, typecheckFiles(proj.files, proj.compilerOptions));
+        try {
+          const proj = loadProjectFromDisk(absRoot, { subDir: parsed.subDir || undefined });
+          tcCache.set(subKey, typecheckFiles(proj.files, proj.compilerOptions));
+        } catch (e) {
+          failedCount++;
+          results.push({ file: relative(absRoot, fp).replace(/\\/g, '/'), ok: false, status: 'INVALID', txId: parsed.txId || null, error: e.message });
+          continue;
+        }
       }
       preTc = tcCache.get(subKey);
     }
@@ -3920,6 +4123,7 @@ export function verifyAllReceipts(rootDir, opts = {}) {
       publicKeyPem,
       publicKeyPath,
       requireSignature,
+      allowExternalPaths,
       precomputedTypecheck: preTc,
     });
     if (r.ok) verifiedCount++;

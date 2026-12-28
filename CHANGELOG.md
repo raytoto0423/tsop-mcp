@@ -4,6 +4,14 @@ All notable changes to `tsop-mcp` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed (V4-01..V4-28)
+- **Receipts / trust**: `verifyReceipt` rejects `changedFiles` and `subDir` that escape the project and non-object receipts; `verifyAllReceipts` no longer crashes on `null`/escaping receipts; once `.tsop/trusted-keys.json` exists it is the only trust authority (no fallback to `tsop.pub.pem`/env key), and a signature that cannot be verified is never reported `VERIFIED`. `revokeTrustedKey` needs a real (>= 8 char, unambiguous) key id; a malformed `.tsoprc.json` now fails closed.
+- **Paths**: receipt `outPath`/`receiptPath`/`receiptsDir`/key paths are confined to the project for MCP/daemon/library callers (`allowExternalPaths` is only set by the local CLI); `detectProjectLanguages` honours containment; MCP `file`/`fromFile`/`toFile` reject whitespace (DSL injection); `protectedPaths` match case-insensitively; policy catches `@ts-expect-error` and nested `any`.
+- **TS-Op**: `@addparam` refuses call args when the body reads `arguments` and emits optional params on overload signatures; `@move` refuses default exports, destination-shadowed globals/helpers and load-time circular imports, and keeps `export *` barrels complete; `@rename` refuses static `name/call/bind/...`, follows `import {x}; export {x}` barrels; `@reorderparam` sees parenthesized `++/--` writes; `@replace` handles get/set pairs atomically.
+- **Py-Op**: collision-safe `@rename`, exact module matching, receiver-aware method rename incl. multi-level subclasses, `@addparam` with `*args`/shadowing/trailing commas, `from . import x` and dotted-module use, `@move` import placement after docstring/`__future__`, safe `@move` targets.
+- **Rs-Op**: aliased/nested `use` trees and module-qualified `Type::method` are handled, token-based `@move` rewrite (strings/attributes untouched), `'\''` and raw identifiers, `@addparam` rejects unresolved receivers (`Vec::push`), safe `@move` targets.
+- **Daemon / audit / CLI**: `callDaemon` fails fast on EOF without newline; `auditGitPr` accepts `subDir` with a trailing slash; inline `--ops` keeps `\n` inside string literals.
+
 ### Fixed (V3-01..V3-24)
 - **Containment**: `subDir`, `journalPath`, receipt `subDir`, git-hook name and daemon `rootDir` can no longer escape the project root; `protectedPaths` is evaluated on project-relative paths even with `subDir`, with a linear-time glob matcher (no ReDoS).
 - **MCP**: `tsop_signature` rejects intra-line DSL injection (unbalanced `paramDecl`/`callArg`, `call:` inside `paramDecl`); header-framed input starting with `Content-Type` is no longer parsed as NDJSON.

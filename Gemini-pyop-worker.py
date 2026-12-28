@@ -95,14 +95,129 @@ def rel_to_module(rel_path):
     return p.replace("/", ".")
 
 
+_ALL_MODULES = set()
+_TARGET_NAMES = set()
+
+
+def set_project_modules(files):
+    _ALL_MODULES.clear()
+    for rel in files:
+        _ALL_MODULES.add(rel_to_module(rel))
+
+
 def module_matches(import_mod, target_mod, target_stem):
-    if not import_mod:
+    """Exact dotted-module match. A shorter/longer dotted suffix (source-root layouts) is accepted only when no other project module could be meant."""
+    if not import_mod or not target_mod:
         return False
-    if import_mod == target_mod or import_mod == target_stem:
+    if import_mod == target_mod:
         return True
-    if target_mod.endswith("." + import_mod) or import_mod.endswith("." + target_stem):
-        return True
+    if target_mod.endswith("." + import_mod):
+        if import_mod in _ALL_MODULES:
+            return False
+        others = [m for m in _ALL_MODULES if m != target_mod and (m == import_mod or m.endswith("." + import_mod))]
+        return not others
+    if import_mod.endswith("." + target_mod):
+        return import_mod not in _ALL_MODULES
     return False
+
+
+def resolve_from_module(rel, node):
+    """Absolute dotted module an ImportFrom refers to (None when it cannot be resolved)."""
+    lvl = getattr(node, "level", 0) or 0
+    if lvl == 0:
+        return node.module
+    parts = rel.replace("\\", "/").split("/")[:-1]
+    up = lvl - 1
+    if up > len(parts):
+        return None
+    base = parts[: len(parts) - up]
+    if node.module:
+        base = base + node.module.split(".")
+    return ".".join(base)
+
+
+def dotted_name(expr):
+    parts = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if isinstance(expr, ast.Name):
+        parts.append(expr.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def collect_module_refs(rel, tree, target_mod, target_stem):
+    """Returns (from_imports, module_aliases): ImportFrom nodes that import FROM the target module, and dotted names that denote the target module."""
+    from_nodes = []
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = resolve_from_module(rel, node)
+            if mod and module_matches(mod, target_mod, target_stem):
+                from_nodes.append(node)
+            for a in node.names:
+                full = (mod + "." + a.name) if mod else a.name
+                if mod is not None and module_matches(full, target_mod, target_stem):
+                    aliases.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if module_matches(a.name, target_mod, target_stem):
+                    aliases.add(a.asname or a.name)
+    return from_nodes, aliases
+
+
+def names_in_tree(tree):
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            out.add(n.id)
+        elif isinstance(n, ast.arg):
+            out.add(n.arg)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(n.name)
+        elif isinstance(n, ast.alias):
+            out.add(n.asname or n.name.split(".")[0])
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            out.update(n.names)
+    return out
+
+
+def class_descendants(files, cls_name):
+    bases_of = {}
+    for rel0, src0 in files.items():
+        for cn in ast.walk(ast.parse(src0, filename=rel0)):
+            if isinstance(cn, ast.ClassDef):
+                bs = set()
+                for b in cn.bases:
+                    if isinstance(b, ast.Name):
+                        bs.add(b.id)
+                    elif isinstance(b, ast.Attribute):
+                        bs.add(b.attr)
+                bases_of.setdefault(cn.name, set()).update(bs)
+    found = {cls_name}
+    changed = True
+    while changed:
+        changed = False
+        for name, bs in bases_of.items():
+            if name not in found and bs & found:
+                found.add(name)
+                changed = True
+    found.discard(cls_name)
+    return found
+
+
+def _builtin_method_names():
+    names = set()
+    for t in (dict, list, set, frozenset, str, bytes, bytearray, tuple, int, float, complex, object):
+        names.update(x for x in dir(t) if not x.startswith("__"))
+    names.update(["read", "write", "close", "flush", "seek", "tell", "readline", "readlines", "start", "join", "acquire", "release", "send", "recv", "put", "submit", "result", "cancel"])
+    return names
+
+
+_BUILTIN_METHOD_NAMES = _builtin_method_names()
 
 
 def build_symbol_map(files):
@@ -379,13 +494,14 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
     """Best-effort receiver typing: 'target' (the renamed class), 'other' (another project class) or 'unknown'."""
     if _depth > 3:
         return "unknown"
+    tn = _TARGET_NAMES | {cls_name}
     if isinstance(expr, ast.Constant) or isinstance(expr, (ast.JoinedStr, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp, ast.DictComp, ast.SetComp)):
         return "other"
     if isinstance(expr, ast.Call):
         fn = expr.func
         imported = _module_import_names(expr, parents)
         if isinstance(fn, ast.Name):
-            if fn.id == cls_name:
+            if fn.id in tn:
                 return "target"
             if fn.id in project_classes:
                 return "other"
@@ -393,7 +509,7 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
                 return "other"
             return "unknown"
         if isinstance(fn, ast.Attribute):
-            if fn.attr == cls_name:
+            if fn.attr in tn:
                 return "target"
             if fn.attr in project_classes:
                 return "other"
@@ -406,7 +522,7 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
     if not isinstance(expr, ast.Name):
         return "unknown"
     name = expr.id
-    if name == cls_name:
+    if name in tn:
         return "target"
     if name in project_classes:
         return "other"
@@ -414,10 +530,10 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
         enc = _enclosing(expr, parents, (ast.ClassDef,))
         if enc is None:
             return "unknown"
-        if enc.name == cls_name and in_target_file:
+        if enc.name in tn and (in_target_file or enc.name != cls_name):
             return "target"
         for b in enc.bases:
-            if isinstance(b, ast.Name) and b.id == cls_name:
+            if (isinstance(b, ast.Name) and b.id in tn) or (isinstance(b, ast.Attribute) and b.attr in tn):
                 return "target"
         return "other"
     scope = _enclosing(expr, parents, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -439,7 +555,7 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
                     aid = ann.id
                 else:
                     aid = None
-                if aid == cls_name:
+                if aid in tn:
                     kinds.append("target")
                 elif aid in project_classes:
                     kinds.append("other")
@@ -480,6 +596,8 @@ def op_rename(files, target_file, symbol, new_name):
     is_member = "." in symbol
     target_mod = rel_to_module(target_file)
     target_stem = target_mod.split(".")[-1] if target_mod else ""
+    set_project_modules(files)
+    _TARGET_NAMES.clear()
 
     if is_member:
         cls_name, method_name = symbol.split(".", 1)
@@ -506,6 +624,13 @@ def op_rename(files, target_file, symbol, new_name):
                         if any(isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef)) and it.name == method_name for it in cn.body):
                             other_owners.append(cn.name)
         project_classes.discard(cls_name)
+        descendants = class_descendants(files, cls_name)
+        _TARGET_NAMES.update(descendants)
+        project_classes -= descendants
+        other_owners = [o for o in other_owners if o not in descendants]
+        for item in found_cls.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == new_name:
+                raise ValueError("Cannot rename {}.{} -> {}: the class already defines a member named '{}'.".format(cls_name, method_name, new_name, new_name))
 
         next_files = dict(files)
         for rel, src in files.items():
@@ -529,6 +654,10 @@ def op_rename(files, target_file, symbol, new_name):
                     kind = classify_receiver(node.value, parents, project_classes, cls_name, rel == target_file)
                     if kind == "other":
                         continue
+                    if kind == "unknown" and method_name in _BUILTIN_METHOD_NAMES:
+                        raise ValueError(
+                            "Ambiguous method rename: '{}.{}' at {}:{} cannot be told apart from a built-in/stdlib method of the same name (receiver type unknown). Add a type annotation or rename manually.".format(
+                                cls_name, method_name, rel, node.lineno))
                     if kind == "unknown" and other_owners:
                         raise ValueError(
                             "Ambiguous method rename: '{}.{}' at {}:{} cannot be told apart from {}.{} (receiver type unknown). Add a type annotation or rename manually.".format(
@@ -559,6 +688,9 @@ def op_rename(files, target_file, symbol, new_name):
     if found_top is None:
         raise ValueError("Top-level symbol '{}' not found in {}".format(symbol, target_file))
 
+    if new_name != symbol and new_name in names_in_tree(tree0):
+        raise ValueError("Cannot rename '{}' -> '{}': '{}' is already bound or used in {} (would silently merge or capture names).".format(symbol, new_name, new_name, target_file))
+
     next_files = dict(files)
     for rel, src in files.items():
         tree = ast.parse(src, filename=rel)
@@ -570,21 +702,18 @@ def op_rename(files, target_file, symbol, new_name):
         edits = []
 
         imported_directly = False
-        module_aliases = set()
+        from_nodes, module_aliases = collect_module_refs(rel, tree, target_mod, target_stem)
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and module_matches(node.module, target_mod, target_stem):
-                for alias in node.names:
-                    if alias.name == symbol:
-                        tok = find_import_name_token(tokens, node, symbol)
-                        if tok:
-                            edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, symbol))
-                        if alias.asname is None:
-                            imported_directly = True
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if module_matches(alias.name, target_mod, target_stem):
-                        module_aliases.add(alias.asname or alias.name.split(".")[-1])
+        for node in from_nodes:
+            for alias in node.names:
+                if alias.name == symbol:
+                    tok = find_import_name_token(tokens, node, symbol)
+                    if tok:
+                        edits.append((pos_to_offset(offsets, *tok.start), pos_to_offset(offsets, *tok.end), new_name, symbol))
+                    if alias.asname is None:
+                        imported_directly = True
+        if imported_directly and rel != target_file and new_name in names_in_tree(tree):
+            raise ValueError("Cannot rename '{}' -> '{}': '{}' is already bound or used in {} (would silently merge or capture names).".format(symbol, new_name, new_name, rel))
 
         if rel == target_file:
             for n in tree.body:
@@ -613,8 +742,7 @@ def op_rename(files, target_file, symbol, new_name):
                     if (
                         isinstance(node, ast.Attribute)
                         and node.attr == symbol
-                        and isinstance(node.value, ast.Name)
-                        and node.value.id in module_aliases
+                        and dotted_name(node.value) in module_aliases
                     ):
                         tok = find_attr_token(tokens, node, symbol, lines=lines)
                         if tok:
@@ -655,6 +783,18 @@ def find_def_param_close_paren(tokens, func_node):
     return None, has_existing_args
 
 
+def prev_is_comma(tokens, close_tok):
+    """True when the last significant token before `close_tok` is a trailing comma."""
+    prev = None
+    for tok in tokens:
+        if tok.start >= close_tok.start:
+            break
+        if tok.type in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+            continue
+        prev = tok
+    return prev is not None and prev.type == tokenize.OP and prev.string == ","
+
+
 def find_call_close_paren(tokens, call_node, lines=None):
     if lines is not None:
         end_lineno = getattr(call_node, "end_lineno", call_node.lineno)
@@ -690,6 +830,8 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
     is_member = "." in func_spec
     target_mod = rel_to_module(target_file)
     target_stem = target_mod.split(".")[-1] if target_mod else ""
+    set_project_modules(files)
+    _TARGET_NAMES.clear()
 
     tree0 = ast.parse(files[target_file], filename=target_file)
     target_func = None
@@ -711,6 +853,13 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
     if target_func is None:
         raise ValueError("Function '{}' not found in {}".format(func_spec, target_file))
 
+    ta = target_func.args
+    do_calls = bool(call_arg) and call_arg != "_"
+    if ta.kwarg is not None:
+        raise ValueError("Cannot @addparam to '{}': its parameter list ends with **{}; the new parameter cannot be appended safely.".format(func_spec, ta.kwarg.arg))
+    if do_calls and (ta.vararg is not None or len(ta.kwonlyargs) > 0):
+        raise ValueError("Cannot @addparam with a call argument to '{}': it has *{} / keyword-only parameters, so a new parameter would be keyword-only and a positional call argument would bind wrongly. Use call:_ and update callers manually.".format(func_spec, ta.vararg.arg if ta.vararg else "..."))
+
     project_classes = set()
     other_owners = []
     if is_member:
@@ -722,6 +871,10 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                         if any(isinstance(it, (ast.FunctionDef, ast.AsyncFunctionDef)) and it.name == func_name for it in cn.body):
                             other_owners.append(cn.name)
         project_classes.discard(cls_name)
+        descendants = class_descendants(files, cls_name)
+        _TARGET_NAMES.update(descendants)
+        project_classes -= descendants
+        other_owners = [o for o in other_owners if o not in descendants]
 
     next_files = dict(files)
     for rel, src in files.items():
@@ -747,25 +900,24 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                 close_tok, has_args = find_def_param_close_paren(tokens, t_node)
                 if close_tok is None:
                     raise ValueError("Could not locate parameter list for {}".format(func_spec))
-                ins = (", " if has_args else "") + param_decl
+                ins = (", " if (has_args and not prev_is_comma(tokens, close_tok)) else "") + param_decl
                 pos = pos_to_offset(offsets, *close_tok.start)
                 edits.append((pos, pos, ins))
 
         if call_arg and call_arg != "_":
             direct_names = set()
             module_aliases = set()
+            shadowed = set()
             if not is_member:
                 if rel == target_file:
                     direct_names.add(func_name)
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ImportFrom) and module_matches(node.module, target_mod, target_stem):
-                        for alias in node.names:
-                            if alias.name == func_name:
-                                direct_names.add(alias.asname or alias.name)
-                    elif isinstance(node, ast.Import):
-                        for alias in node.names:
-                            if module_matches(alias.name, target_mod, target_stem):
-                                module_aliases.add(alias.asname or alias.name.split(".")[-1])
+                from_nodes, module_aliases = collect_module_refs(rel, tree, target_mod, target_stem)
+                for node in from_nodes:
+                    for alias in node.names:
+                        if alias.name == func_name:
+                            direct_names.add(alias.asname or alias.name)
+                for dn in direct_names:
+                    shadowed |= shadowed_name_ids(tree, dn)
 
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
@@ -780,20 +932,21 @@ def op_addparam(files, target_file, func_spec, param_decl, call_arg):
                                     cls_name, func_name, rel, node.lineno, other_owners[0], func_name))
                         matched = kind != "other"
                 else:
-                    if isinstance(node.func, ast.Name) and node.func.id in direct_names:
+                    if isinstance(node.func, ast.Name) and node.func.id in direct_names and id(node.func) not in shadowed:
                         matched = True
                     elif (
                         isinstance(node.func, ast.Attribute)
                         and node.func.attr == func_name
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id in module_aliases
+                        and dotted_name(node.func.value) in module_aliases
                     ):
                         matched = True
                 if matched:
+                    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                        raise ValueError("Cannot @addparam: call at {}:{} uses *args/**kwargs unpacking, so the new argument cannot be placed safely.".format(rel, node.lineno))
                     close_tok = find_call_close_paren(tokens, node, lines=lines)
                     if close_tok is not None:
                         has_call_args = (len(node.args) + len(node.keywords)) > 0
-                        ins = (", " if has_call_args else "") + call_arg
+                        ins = (", " if (has_call_args and not prev_is_comma(tokens, close_tok)) else "") + call_arg
                         pos = pos_to_offset(offsets, *close_tok.start)
                         edits.append((pos, pos, ins))
 
@@ -902,6 +1055,29 @@ def insert_imports(imports, extracted, existing_to_src):
     return "\n".join(imports) + "\n\n\n" + extracted
 
 
+def insert_import_after_header(src, line):
+    """Insert `line` after the module docstring and any `from __future__` imports."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return line + "\n" + src
+    last = 0
+    for i, st in enumerate(tree.body):
+        if i == 0 and isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+            last = st.end_lineno
+            continue
+        if isinstance(st, ast.ImportFrom) and st.module == "__future__":
+            last = st.end_lineno
+            continue
+        break
+    ls = src.splitlines(True)
+    head = "".join(ls[:last])
+    rest = "".join(ls[last:])
+    if head and not head.endswith("\n"):
+        head += "\n"
+    return head + line + "\n" + rest
+
+
 def _norm_rel(p):
     n = os.path.normpath(str(p).replace("\\", "/")).replace("\\", "/")
     return n[2:] if n.startswith("./") else n
@@ -916,6 +1092,12 @@ def op_move(files, from_file, symbol, to_file):
         raise ValueError("Source Python file not found: {}".format(from_file))
     if from_file == to_file:
         raise ValueError("@move source and destination are identical: {}".format(from_file))
+    if not to_file.endswith(".py"):
+        raise ValueError("@move destination must be a .py file: {}".format(to_file))
+    to_segs = to_file.split("/")
+    if os.path.isabs(to_file) or ".." in to_segs or any(sg.startswith(".") and sg != "." for sg in to_segs) or "node_modules" in to_segs:
+        raise ValueError("@move destination is not an allowed project source path: {}".format(to_file))
+    set_project_modules(files)
 
     src_from = files[from_file]
     tree_from = ast.parse(src_from, filename=from_file)
@@ -959,7 +1141,7 @@ def op_move(files, from_file, symbol, to_file):
         rem_tree = ast.parse(new_from_src, filename=from_file)
         still_used = any(isinstance(n, ast.Name) and n.id == symbol for n in ast.walk(rem_tree))
         if still_used:
-            new_from_src = "from {} import {}\n{}".format(new_mod, symbol, new_from_src)
+            new_from_src = insert_import_after_header(new_from_src, "from {} import {}".format(new_mod, symbol))
     except SyntaxError:
         pass
 
@@ -988,21 +1170,11 @@ def op_move(files, from_file, symbol, to_file):
         changed = False
         # Process bottom-up to preserve line numbers
         # Module-attribute access (`import old_mod; old_mod.symbol`) cannot be rewritten safely: refuse instead of breaking it.
-        mod_aliases = set()
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                for al in n.names:
-                    if module_matches(al.name, old_mod, old_stem):
-                        mod_aliases.add(al.asname or al.name.split(".")[-1])
+        imp_nodes, mod_aliases = collect_module_refs(rel, tree, old_mod, old_stem)
         if mod_aliases:
             for n in ast.walk(tree):
-                if isinstance(n, ast.Attribute) and n.attr == symbol and isinstance(n.value, ast.Name) and n.value.id in mod_aliases:
-                    raise ValueError("@move cannot safely rewrite module-attribute access '{}.{}' at {}:{}; use 'from {} import {}' first.".format(n.value.id, symbol, rel, n.lineno, old_mod, symbol))
-        imp_nodes = [
-            n
-            for n in ast.walk(tree)
-            if isinstance(n, ast.ImportFrom) and module_matches(n.module, old_mod, old_stem)
-        ]
+                if isinstance(n, ast.Attribute) and n.attr == symbol and dotted_name(n.value) in mod_aliases:
+                    raise ValueError("@move cannot safely rewrite module-attribute access '{}.{}' at {}:{}; use 'from {} import {}' first.".format(dotted_name(n.value), symbol, rel, n.lineno, old_mod, symbol))
         for imp in sorted(imp_nodes, key=lambda n: n.lineno, reverse=True):
             names = imp.names
             matching = [a for a in names if a.name == symbol]

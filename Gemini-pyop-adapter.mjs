@@ -248,6 +248,33 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
       return { ok: false, error: `Py-Op transaction rejected: path escapes project root: ${escaped.join(', ')}` };
     }
   }
+  {
+    const bad = [];
+    for (const rel of Object.keys(afterFiles)) {
+      if (rel in proj.files) continue;
+      const norm = rel.replace(/\\/g, '/');
+      const segs = norm.split('/');
+      const target = join(proj.scanRoot, rel);
+      if (!norm.endsWith('.py')) bad.push(`${rel} (not a .py file)`);
+      else if (segs.some((s) => s.startsWith('.') && s !== '.' && s !== '..')) bad.push(`${rel} (hidden or tool directory)`);
+      else if (segs.includes('node_modules')) bad.push(`${rel} (node_modules)`);
+      else if (existsSync(target)) bad.push(`${rel} (already exists on disk and is not a tracked Python source file)`);
+    }
+    if (bad.length) {
+      return {
+        ok: false,
+        language: 'python',
+        applied: false,
+        rolledBack: true,
+        dryRun,
+        elapsedMs: Date.now() - t0,
+        executedOps: workerRes.executedOps || parsedOps,
+        changedFiles: [],
+        newTypeErrors: [],
+        message: `Py-Op transaction rejected: refusing to create/overwrite ${bad.join(', ')}`,
+      };
+    }
+  }
   const writtenFiles = [];
   const createdFiles = [];
   let txId = null;

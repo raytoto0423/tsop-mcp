@@ -118,6 +118,22 @@ function callDaemonOnce(endpoint, method, params = {}, timeoutMs = 30000) {
       if (!connected) err.connectPhase = true;
       finish(err);
     });
+    const onEnd = () => {
+      if (settled) return;
+      const rest = (buf + decoder.end()).trim();
+      if (rest) {
+        try {
+          const msg = JSON.parse(rest);
+          if (msg.error) return finish(new Error(msg.error));
+          return finish(null, msg.result);
+        } catch {
+          /* fall through */
+        }
+      }
+      finish(new Error(`TS-Op daemon closed the connection without a complete response (${method})`));
+    };
+    socket.on('end', onEnd);
+    socket.on('close', onEnd);
   });
 }
 
@@ -257,11 +273,13 @@ export async function startDaemonServer(opts = {}) {
       return getTransactionHistory(targetDir, { limit: params.limit || 20 });
     }
     if (method === 'receipt') {
-      return generateReceipt(targetDir, params);
+      const { allowExternalPaths: _a, ...safeParams } = params || {};
+      return generateReceipt(targetDir, safeParams);
     }
     if (method === 'verify') {
-      if (params.all) return verifyAllReceipts(targetDir, params);
-      return verifyReceipt(targetDir, params);
+      const { allowExternalPaths: _b, ...safeV } = params || {};
+      if (safeV.all) return verifyAllReceipts(targetDir, safeV);
+      return verifyReceipt(targetDir, safeV);
     }
     if (method === 'shutdown') {
       setTimeout(() => {

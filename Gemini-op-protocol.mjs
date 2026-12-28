@@ -24,6 +24,7 @@ import {
   generateReceipt,
   verifyAllReceipts,
   loadTrustStore,
+  resolveContainedSubDir,
 } from './Gemini-tsop-engine.mjs';
 import {
   detectPythonBinary,
@@ -189,7 +190,7 @@ export class OpProtocolRegistry {
 
   detectProjectLanguages(rootDir, opts = {}) {
     const absRoot = resolve(rootDir);
-    const scanRoot = opts.subDir ? resolve(absRoot, opts.subDir) : absRoot;
+    const scanRoot = opts.subDir ? resolveContainedSubDir(absRoot, opts.subDir) : absRoot;
     if (!existsSync(scanRoot)) throw new Error(`Directory not found: ${scanRoot}`);
 
     const counts = new Map();
@@ -371,7 +372,7 @@ for (const a of builtInAdapters) {
 // v0.5.0 Git-Native PR Diff Compliance Auditor (`tsop audit`)
 // ============================================================================
 function normalizeRel(p) {
-  return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  return String(p || '').replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/{2,}/g, '/');
 }
 
 function getGitChangedFiles(absRoot, opts = {}) {
@@ -482,7 +483,9 @@ export function auditGitPr(rootDir, opts = {}) {
     } catch {
       continue;
     }
-    const prefix = parsed.subDir ? `${normalizeRel(parsed.subDir)}/` : '';
+    if (!parsed || typeof parsed !== 'object') continue;
+    const subNorm = normalizeRel(parsed.subDir).replace(/\/+$/, '').replace(/^\.$/, '');
+    const prefix = subNorm ? `${subNorm}/` : '';
     const fileResByRel = new Map((r.fileResults || []).map((fr) => [normalizeRel(fr.file), fr]));
     const receiptHardFail =
       r.status === 'TAMPERED' ||
