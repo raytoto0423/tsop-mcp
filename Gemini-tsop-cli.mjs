@@ -55,10 +55,20 @@ import {
 import { startMcpStdioServer } from './Gemini-tsop-mcp.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || ENGINE_VERSION;
+  } catch {
+    return ENGINE_VERSION;
+  }
+})();
 
 function printHelp() {
-  console.log(`TS-Op CLI & MCP Server (v${ENGINE_VERSION}) — Op-Protocol v${OP_PROTOCOL_VERSION} (TS-Op + Py-Op + Rs-Op)
+  console.log(`TS-Op CLI & MCP Server (v${PKG_VERSION} · engine v${ENGINE_VERSION}) — Op-Protocol v${OP_PROTOCOL_VERSION} (TS-Op + Py-Op + Rs-Op)
 Usage:
+  tsop --version | -v
+      Print CLI package, engine, and Op-Protocol versions.
+
   tsop mcp
       Start the JSON-RPC 2.0 MCP server over stdio (16 tools, watcher-accelerated, polyglot).
 
@@ -217,6 +227,10 @@ function scaffoldInit(targetDir, flags) {
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === '-v' || cmd === '--version') {
+  console.log(`tsop-mcp v${PKG_VERSION} (engine v${ENGINE_VERSION}, Op-Protocol v${OP_PROTOCOL_VERSION})`);
+  process.exit(0);
+}
 if (!cmd || cmd === '-h' || cmd === '--help') {
   printHelp();
   process.exit(0);
@@ -727,6 +741,7 @@ async function runCli() {
       const rustTc = detectRustToolchains();
       const trustInfo = listTrustedKeys(dir);
       const checks = {
+        packageVersion: PKG_VERSION,
         engineVersion: ENGINE_VERSION,
         protocolVersion: OP_PROTOCOL_VERSION,
         nodeVersion: process.version,

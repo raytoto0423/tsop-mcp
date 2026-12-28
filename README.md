@@ -12,7 +12,9 @@ Instead of asking AI coding agents to emit thousands of tokens of fragile `searc
 
 ---
 
-## Why `tsop-mcp`? (30-Second Comparison)
+## 30-Second Visual Comparison
+
+![tsop-mcp 30-second side-by-side comparison](./demo/Gemini-30s-demo.svg)
 
 | Approach | Agent Output Needed for Multi-File Refactor | Compiler Verification | Rollback on Regression |
 | :--- | :--- | :--- | :--- |
@@ -26,19 +28,14 @@ npx -y tsop-mcp plan ./my-project --ops "@rename src/price.ts price -> totalPric
 
 ---
 
-## Status & Scope (Public Beta)
+## 1-Line / Copy-Paste MCP Setup
 
-- **Best suited for:** Multi-file structural refactorings (`@rename`, `@addparam`, `@removeparam`, `@reorderparam`, `@move`, `@organize`) across TypeScript (and polyglot Python/Rust repos).
-- **Verified baseline:** Core engine matches the locked `v0.5.0` baseline (108/108 automated unit, adversarial, monorepo, daemon, Ed25519 receipt, and Git PR audit tests passed).
-- **Not a replacement for single-function logic edits:** For pure single-function algorithm changes, use standard direct edits (built-in `tsop_route` helps agents decide automatically).
-- **Important note on savings:** Multi-file structural edits reduce **output tokens by 96–99.8%** in benchmark suites; total end-to-end API cost savings depend on your prompt/input-token ratio and are currently being benchmarked across live workflows.
+### Claude Code
+```bash
+claude mcp add tsop -- npx -y tsop-mcp mcp
+```
 
----
-
-## Quick Start (MCP Server)
-
-Add `tsop-mcp` to your MCP client configuration (Cursor, Claude Code, Antigravity, etc.):
-
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
 ```json
 {
   "mcpServers": {
@@ -50,14 +47,52 @@ Add `tsop-mcp` to your MCP client configuration (Cursor, Claude Code, Antigravit
 }
 ```
 
+### Windsurf (`~/.codeium/windsurf/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "tsop": {
+      "command": "npx",
+      "args": ["-y", "tsop-mcp", "mcp"]
+    }
+  }
+}
+```
+
+### Antigravity / Project `.mcp.json`
+```json
+{
+  "mcpServers": {
+    "tsop": {
+      "command": "npx",
+      "args": ["-y", "tsop-mcp", "mcp"]
+    }
+  }
+}
+```
+
+> **Registry & Smithery Ready:** Includes [`server.json`](./server.json) (`mcpName: io.github.raytoto0423/tsop-mcp`) for the Official MCP Registry and [`smithery.yaml`](./smithery.yaml) for Smithery.
+
 ### Provided MCP Tools (16)
 `tsop_route`, `tsop_map`, `tsop_inspect`, `tsop_plan`, `tsop_apply`, `tsop_rename`, `tsop_signature`, `tsop_move`, `tsop_verify`, `tsop_undo`, `tsop_history`, `tsop_py_map`, `tsop_py_apply`, `tsop_poly_map`, `tsop_poly_apply`, `tsop_audit`
+
+---
+
+## Status & Scope (Public Beta)
+
+- **Best suited for:** Multi-file structural refactorings (`@rename`, `@addparam`, `@removeparam`, `@reorderparam`, `@move`, `@organize`) across TypeScript (and polyglot Python/Rust repos).
+- **Verified baseline:** Core engine matches the locked `v0.5.0` baseline byte-for-byte (108/108 automated unit, adversarial, monorepo, daemon, Ed25519 receipt, and Git PR audit tests passed).
+- **Not a replacement for single-function logic edits:** For pure single-function algorithm changes, use standard direct edits (built-in `tsop_route` helps agents decide automatically).
+- **Important note on savings:** Multi-file structural edits reduce **output tokens by 96–99.8%** in benchmark suites; total end-to-end API cost savings depend on your prompt/input-token ratio and are currently being benchmarked across live workflows.
 
 ---
 
 ## Quick Start (CLI)
 
 ```bash
+# Check installed package & engine version
+npx -y tsop-mcp --version
+
 # Dry-run a semantic rename across a TypeScript project
 npx tsop-mcp plan ./my-project --ops "@rename src/price.ts price -> totalPrice" --json
 

@@ -1,0 +1,13 @@
+# Smithery configuration file: https://smithery.ai/docs/config#smitheryyaml
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties: {}
+    required: []
+  commandFunction: |-
+    () => ({
+      command: "npx",
+      args: ["-y", "tsop-mcp@latest", "mcp"],
+    })
+  exampleConfig: {}

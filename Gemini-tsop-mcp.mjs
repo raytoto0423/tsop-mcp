@@ -3,6 +3,9 @@
 // Zero external runtime deps beyond TypeScript compiler API (+ stdlib Python / rustc for polyglot).
 // Watcher-accelerated disk cache + 16 tools (TS-Op + Py-Op + Rs-Op + Polyglot SDK + Git PR Auditor).
 
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ENGINE_VERSION,
   loadProjectFromDisk,
@@ -28,9 +31,18 @@ import {
   auditGitPr,
 } from './Gemini-op-protocol.mjs';
 
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(__dirname, 'package.json'), 'utf8')).version || ENGINE_VERSION;
+  } catch {
+    return ENGINE_VERSION;
+  }
+})();
+
 const SERVER_INFO = {
   name: 'tsop-mcp',
-  version: ENGINE_VERSION,
+  version: PKG_VERSION,
 };
 
 const TOOLS = [
@@ -685,8 +697,6 @@ export function startMcpStdioServer() {
   });
 }
 
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
   startMcpStdioServer();
 }

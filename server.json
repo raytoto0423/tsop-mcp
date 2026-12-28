@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.raytoto0423/tsop-mcp",
+  "title": "TS-Op MCP — Compiler-Backed Semantic Refactoring",
+  "description": "Compiler-backed refactoring MCP server (TS/Py/Rust) with atomic rollback & Ed25519 receipts.",
+  "version": "0.5.2",
+  "repository": {
+    "url": "https://github.com/raytoto0423/tsop-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "tsop-mcp",
+      "version": "0.5.2",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start the TS-Op JSON-RPC 2.0 MCP server over stdio"
+        }
+      ]
+    }
+  ]
+}

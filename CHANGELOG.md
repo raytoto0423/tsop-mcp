@@ -2,6 +2,18 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.2] - 2026-12-28
+
+### Added
+- Official MCP Registry manifest (`server.json`) and `mcpName` (`io.github.raytoto0423/tsop-mcp`) in `package.json` for registry ownership verification.
+- Smithery deployment configuration (`smithery.yaml`) for `stdio` + `npx` launch.
+- 30-second side-by-side visual comparison asset (`demo/Gemini-30s-demo.svg`) embedded directly in `README.md`.
+- Copy-paste MCP setup snippets for Claude Code (`claude mcp add`), Cursor, Windsurf, and Antigravity.
+- CLI `--version` / `-v` flag and synchronized package version reporting in `--help`, `doctor`, and MCP `initialize` `serverInfo`.
+
+### Unchanged (Verified Baseline)
+- Zero changes to `Gemini-tsop-engine.mjs`, `Gemini-op-protocol.mjs`, `Gemini-pyop-adapter.mjs`, `Gemini-rsop-adapter.mjs`, or `Gemini-tsop-daemon.mjs` (108/108 verified baseline preserved byte-for-byte).
+
 ## [0.5.1] - 2026-12-28
 
 ### Added
