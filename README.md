@@ -2,6 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/tsop-mcp.svg)](https://www.npmjs.com/package/tsop-mcp)
 [![CI](https://github.com/raytoto0423/tsop-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/raytoto0423/tsop-mcp/actions/workflows/ci.yml)
+[![tsop-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/raytoto0423/tsop-mcp/badges/score.svg)](https://glama.ai/mcp/servers/raytoto0423/tsop-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg)](https://nodejs.org)
 
@@ -71,7 +72,9 @@ claude mcp add tsop -- npx -y tsop-mcp mcp
 }
 ```
 
-> **Registry & Smithery Ready:** Includes [`server.json`](./server.json) (`mcpName: io.github.raytoto0423/tsop-mcp`) for the Official MCP Registry and [`smithery.yaml`](./smithery.yaml) for Smithery.
+> **Registries Ready:** Includes [`server.json`](./server.json) (`mcpName: io.github.raytoto0423/tsop-mcp`) for the Official MCP Registry, [`smithery.yaml`](./smithery.yaml) for Smithery, and [`glama.json`](./glama.json) + [`Dockerfile`](./Dockerfile) for Glama.
+
+[![tsop-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/raytoto0423/tsop-mcp/badges/card.svg)](https://glama.ai/mcp/servers/raytoto0423/tsop-mcp)
 
 ### Provided MCP Tools (16)
 `tsop_route`, `tsop_map`, `tsop_inspect`, `tsop_plan`, `tsop_apply`, `tsop_rename`, `tsop_signature`, `tsop_move`, `tsop_verify`, `tsop_undo`, `tsop_history`, `tsop_py_map`, `tsop_py_apply`, `tsop_poly_map`, `tsop_poly_apply`, `tsop_audit`
@@ -131,6 +134,7 @@ npx tsop-mcp init ./my-project --all --ci
 ## Links
 
 - **npm:** https://www.npmjs.com/package/tsop-mcp
+- **Glama:** https://glama.ai/mcp/servers/raytoto0423/tsop-mcp
 - **GitHub:** https://github.com/raytoto0423/tsop-mcp
 - **Issues:** https://github.com/raytoto0423/tsop-mcp/issues
 - **Changelog:** [CHANGELOG.md](./CHANGELOG.md)

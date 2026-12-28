@@ -2,6 +2,17 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.3] - 2026-12-28
+
+### Added
+- Glama metadata manifest (`glama.json`) with verified maintainer `raytoto0423`.
+- Lightweight `node:22-slim` `Dockerfile` and `.dockerignore` for Glama automated builds, security scanning, and containerized `stdio` execution.
+- Glama Score & Card badges and directory link in `README.md`.
+- `registryBaseUrl` in `server.json` for Official MCP Registry compatibility and expanded CI checks for `glama.json` and MCP `tools/list` (16 tools).
+
+### Unchanged (Verified Baseline)
+- Zero changes to `Gemini-tsop-engine.mjs`, `Gemini-op-protocol.mjs`, `Gemini-pyop-adapter.mjs`, `Gemini-rsop-adapter.mjs`, or `Gemini-tsop-daemon.mjs` (108/108 verified baseline preserved byte-for-byte).
+
 ## [0.5.2] - 2026-12-28
 
 ### Added

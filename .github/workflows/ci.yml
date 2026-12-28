@@ -28,12 +28,13 @@ jobs:
         run: |
           node ./Gemini-tsop-cli.mjs --version
           node ./Gemini-tsop-cli.mjs --help
-          node -e "const p=require('./package.json'), s=require('./server.json'); if(p.mcpName!==s.name || p.version!==s.version) process.exit(1); console.log('Manifest OK:', s.name, s.version);"
+          node -e "const p=require('./package.json'), s=require('./server.json'), g=require('./glama.json'); if(p.mcpName!==s.name || p.version!==s.version || s.packages[0].version!==p.version || !Array.isArray(g.maintainers) || !g.maintainers.length) process.exit(1); console.log('Manifests OK:', s.name, s.version, 'maintainers:', g.maintainers.join(','));"
+          test -f ./Dockerfile
           node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops "@rename GPT-price.ts price -> totalPrice" --json
 
-      - name: Verify MCP server initialize handshake
+      - name: Verify MCP server initialize handshake & 16 tools
         run: |
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}\n' | node ./Gemini-tsop-mcp.mjs | grep -q '"tsop-mcp"'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | node ./Gemini-tsop-mcp.mjs | node -e "const fs=require('fs'); const lines=fs.readFileSync(0,'utf8').trim().split(/\r?\n/).map(l=>JSON.parse(l)); if(lines[0]?.result?.serverInfo?.name!=='tsop-mcp' || lines[1]?.result?.tools?.length!==16) process.exit(1); console.log('MCP OK:', lines[0].result.serverInfo.version, 'tools:', lines[1].result.tools.length);"
 
       - name: Verify npm package contents
         run: npm pack --dry-run
