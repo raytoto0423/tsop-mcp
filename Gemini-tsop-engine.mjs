@@ -875,8 +875,18 @@ export class IncrementalTsSession {
     const nmDirs = Array.isArray(this.compilerOptions.tsopNodeModules) ? this.compilerOptions.tsopNodeModules : [];
     delete this.compilerOptions.tsopNodeModules;
     const NM_PREFIX = `${VIRTUAL_ROOT}/node_modules/`;
+    // v0.5.14: module resolution probes thousands of non-existent paths; memoize the disk lookups per service.
+    const nmMapCache = new Map();
+    const nmDirCache = new Map();
     const nmMap = (vp) => {
-      if (!nmDirs.length || typeof vp !== 'string') return undefined;
+      if (typeof vp !== 'string') return undefined;
+      if (nmMapCache.has(vp)) return nmMapCache.get(vp);
+      const v = nmMapRaw(vp);
+      nmMapCache.set(vp, v);
+      return v;
+    };
+    const nmMapRaw = (vp) => {
+      if (!nmDirs.length) return undefined;
       let rest;
       if (vp.startsWith(NM_PREFIX)) rest = vp.slice(NM_PREFIX.length);
       else { const i = vp.indexOf('/node_modules/'); if (i < 0 || !vp.startsWith(VIRTUAL_ROOT + '/')) return undefined; rest = vp.slice(i + '/node_modules/'.length); }
@@ -884,7 +894,7 @@ export class IncrementalTsSession {
       return undefined;
     };
     const nmRead = (vp) => { const full = nmMap(vp); if (!full) return undefined; try { if (statSync(full).isFile()) return readLib(full); } catch { /* ignore */ } return undefined; };
-    const nmDir = (vp) => { const full = nmMap(vp); if (!full) return false; try { return statSync(full).isDirectory(); } catch { return false; } };
+    const nmDir = (vp) => { if (nmDirCache.has(vp)) return nmDirCache.get(vp); const full = nmMap(vp); let r = false; if (full) { try { r = statSync(full).isDirectory(); } catch { r = false; } } nmDirCache.set(vp, r); return r; };
     const host = {
       directoryExists: (d) => { const n = d.endsWith('/') && d.length > 1 ? d.slice(0, -1) : d; return self.dirSet.has(n) || nmDir(n) || (nmDirs.length && n === `${VIRTUAL_ROOT}/node_modules`) || (!n.startsWith(VIRTUAL_ROOT) && true); },
       getDirectories: (d) => { const full = nmMap(d.replace(/\/$/, '')) || (d.replace(/\/$/, '') === `${VIRTUAL_ROOT}/node_modules` ? nmDirs[0] : undefined); if (!full) return []; try { return readdirSync(full, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; } },
@@ -921,6 +931,7 @@ export class IncrementalTsSession {
               const norm = d.endsWith('/') && d.length > 1 ? d.slice(0, -1) : d;
               return self.dirSet.has(norm);
             };
+            if (!self._modCache) self._modCache = ts.createModuleResolutionCache(VIRTUAL_ROOT, (x) => x, self.compilerOptions);
             const res = ts.resolveModuleName(
               mod,
               containingFile,
@@ -931,6 +942,7 @@ export class IncrementalTsSession {
                 directoryExists: (d) => dirHas(d) || nmDir(d) || (nmDirs.length > 0 && d.replace(/\/$/, '') === `${VIRTUAL_ROOT}/node_modules`),
                 getCurrentDirectory: () => VIRTUAL_ROOT,
               },
+              self._modCache,
             ).resolvedModule;
             if (res && nmRead(res.resolvedFileName) !== undefined && !self.vfs.has(res.resolvedFileName)) {
               return { resolvedFileName: res.resolvedFileName, extension: getTsExtension(res.resolvedFileName), isExternalLibraryImport: true };
@@ -956,7 +968,9 @@ export class IncrementalTsSession {
   // after many prior edits), so a rejection must be confirmed against a cold program before it is trusted.
   resetService() {
     try { this.service.dispose(); } catch { /* ignore */ }
-    this.docRegistry = ts.createDocumentRegistry();
+    // v0.5.14: keep the document registry so unchanged node_modules/lib SourceFiles are not parsed twice;
+    // a fresh language service still builds a brand-new program, so no stale semantic state survives.
+    this._modCache = null;
     this.service = ts.createLanguageService(this._host, this.docRegistry);
     this._diagCache.clear();
     for (const k of this.vfs.keys()) this.versions.set(k, sha256(this.vfs.get(k) + '\0' + (this._epoch = (this._epoch || 0) + 1)));
@@ -1015,7 +1029,7 @@ export class IncrementalTsSession {
         structureChanged = true;
       }
     }
-    if (structureChanged) this._rebuildDirIndex();
+    if (structureChanged) { this._rebuildDirIndex(); this._modCache = null; }
     if (changed > 0) this._recomputeFingerprint();
     return changed;
   }
@@ -1350,7 +1364,11 @@ export function extractSymbolSource(filesMap, relFile, symbolName) {
   return matches.length ? matches.join('\n\n') : null;
 }
 
+// v0.5.14: single shared normalizer for project-relative paths (Windows backslashes, leading ./).
+export function normRelPath(p) { return typeof p === 'string' ? p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '') : p; }
+
 export function inspectSymbol(filesMap, relFile, symbolName, extraOpts = {}, session = null) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
@@ -1564,6 +1582,7 @@ const TS_IDENT_RE = /^[\p{ID_Start}_$][\p{ID_Continue}$\u200c\u200d]*$/u;
 const TS_RESERVED_WORDS = new Set(['break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'await', 'arguments', 'eval', 'undefined']);
 
 export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {}, session = null) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   if (!TS_IDENT_RE.test(newName.startsWith('#') ? newName.slice(1) : newName)) throw new Error(`Invalid identifier: ${newName}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
@@ -1764,6 +1783,7 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
 }
 
 export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallArg = '_', extraOpts = {}, session = null) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
@@ -1979,6 +1999,7 @@ function hasHiddenEvaluation(node) {
 }
 
 export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = {}, session = null) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
@@ -2083,6 +2104,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
 }
 
 export function opReorderParams(filesMap, relFile, funcName, newOrderList, extraOpts = {}, session = null) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const s = session || new IncrementalTsSession(filesMap, extraOpts);
   s.sync(filesMap);
@@ -3051,6 +3073,7 @@ export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session 
 }
 
 export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const src = filesMap[relFile];
   const sf = ts.createSourceFile(relFile, src, ts.ScriptTarget.ESNext, true);
@@ -3193,6 +3216,7 @@ export function opCreateFile(filesMap, relFile, content) {
 
 // v0.5.12 @addimport: add an import to a file; merges into an existing import of the same module, no-op if already imported.
 export function opAddImport(filesMap, relFile, importText) {
+  relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
   const src = filesMap[relFile];
   const wantSf = ts.createSourceFile('__imp.ts', importText, ts.ScriptTarget.ESNext, true);

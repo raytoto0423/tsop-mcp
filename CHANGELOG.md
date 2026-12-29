@@ -2,6 +2,14 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.14]
+
+### Fixed
+- **Windows backslash paths** (`src\\utils\\pricing.ts`) are now normalised in one shared helper (`normRelPath`) used by every op entry point (`@rename`, `@addparam`, `@dropparam`, `@reorderparam`, `@replace`, `@patch`, `@addimport`, inspect/signature). Previously only `@organize`/`@create` accepted them and the rest failed with `Unknown file`.
+
+### Performance
+- Cold `plan` on a real project with `node_modules` is ~30-40% faster: `node_modules` existence/stat probes and bare-module resolutions are memoised per service, and the confirm-on-cold-program reset (`BLOCKED` path) no longer re-parses unchanged library files.
+
 ## [0.5.13]
 
 ### Fixed
