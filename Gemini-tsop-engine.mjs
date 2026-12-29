@@ -994,18 +994,21 @@ export class IncrementalTsSession {
     if (cached) return cached;
 
     const errors = [];
+    const IMPLICIT_ANY = new Set([7005, 7006, 7019, 7031, 7034]);
     for (const fn of this.vfs.keys()) {
+      let unresolvedBare = false;
+      const fileErrors = [];
       const diags = [
         ...this.service.getSyntacticDiagnostics(fn),
         ...this.service.getSemanticDiagnostics(fn),
       ];
       for (const d of diags) {
         const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
-        if (d.code === 2307 && /Cannot find module '[^.]/.test(msg)) continue;
+        if (d.code === 2307 && /Cannot find module '[^.]/.test(msg)) { unresolvedBare = true; continue; }
         if (d.code === 2792) continue;
         const lc = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : null;
         const rel = fromVPath(fn);
-        errors.push({
+        fileErrors.push({
           file: rel,
           line: lc ? lc.line + 1 : 0,
           code: d.code,
@@ -1013,6 +1016,12 @@ export class IncrementalTsSession {
           key: `${rel}|TS${d.code}|${msg}`,
           formatted: `${rel}${lc ? `:${lc.line + 1}` : ''}: TS${d.code} ${msg}`,
         });
+      }
+      // Bare packages (node_modules) are not loaded into the virtual FS, so callbacks typed by them fall back to
+      // implicit any. Keep these in the delta gate (still compared before/after) but flag them as environment noise.
+      for (const e of fileErrors) {
+        if (unresolvedBare && IMPLICIT_ANY.has(e.code)) e.externalNoise = true;
+        errors.push(e);
       }
     }
     const result = { ok: errors.length === 0, errors };
@@ -1109,6 +1118,7 @@ export function computeDiagnosticDelta(beforeFiles, afterFiles, extraOpts = {}, 
   }
   return {
     beforeCount: before.errors.length,
+    beforeExternalNoise: before.errors.filter((e) => e.externalNoise).length,
     afterCount: after.errors.length,
     newErrors,
     ok: newErrors.length === 0,
@@ -3164,6 +3174,56 @@ function parseAddParamLine(line) {
   return [line, head[1], head[2], param, cm[1].trim()];
 }
 
+// Rename dry-run aid: after a rename, list string / template literals that still contain the OLD name as a whole word.
+// The language service never touches string contents, so these may be runtime keys (`obj["price"]`, JSON fields,
+// `getAttribute('price')`) that now point at nothing. Informational only: never blocks or edits anything.
+export function baselineNoiseWarnings(delta) {
+  const n = delta?.beforeExternalNoise || 0;
+  if (!n) return [];
+  return [`baselineErrors includes ${n} implicit-any diagnostic(s) (TS7006/TS7031...) in files importing packages that are not loaded into TS-Op's virtual FS (node_modules). They also appear before the edit, so they are NOT caused by it and do not block apply; run tsc --noEmit in your project for the authoritative baseline.`];
+}
+
+export function collectOpWarnings(executedOps) {
+  const w = [];
+  for (const e of executedOps || []) {
+    if (e.op === 'rename' && e.stringMatchTotal) {
+      const shown = e.stringMatches.slice(0, 5).map((x) => `${x.file}:${x.line} ${JSON.stringify(x.text)}`).join('; ');
+      w.push(`rename ${e.from} -> ${e.to}: ${e.stringMatchTotal} string/template literal(s) still contain "${e.from.split('.').pop()}" and were NOT changed (runtime keys, JSON fields, selectors?). Review: ${shown}${e.stringMatchTotal > 5 ? ' ...' : ''}`);
+    }
+  }
+  return w;
+}
+
+export function findStringNameMatches(afterFiles, oldName, { limit = 20 } = {}) {
+  const word = String(oldName).replace(/^#/, '').split('.').pop();
+  const out = { matches: [], total: 0 };
+  if (!word) return out;
+  const esc = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?<![\\p{ID_Continue}$])${esc}(?![\\p{ID_Continue}$])`, 'u');
+  for (const rel of Object.keys(afterFiles).sort()) {
+    const text = afterFiles[rel];
+    if (typeof text !== 'string' || !/\.(?:[cm]?[jt]sx?)$/.test(rel) || !text.includes(word)) continue;
+    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.ESNext, true, /\.[jt]sx$/.test(rel) ? ts.ScriptKind.TSX : undefined);
+    (function walk(n) {
+      const isLit = ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateHead(n) || ts.isTemplateMiddle(n) || ts.isTemplateTail(n);
+      if (isLit) {
+        const par = n.parent;
+        const isModuleSpec = par && ((ts.isImportDeclaration(par) || ts.isExportDeclaration(par)) && par.moduleSpecifier === n || ts.isExternalModuleReference(par) || ts.isImportTypeNode(par) || ts.isLiteralTypeNode(par) && par.parent && ts.isImportTypeNode(par.parent));
+        if (!isModuleSpec && re.test(n.text)) {
+          out.total++;
+          if (out.matches.length < limit) {
+            const { line } = sf.getLineAndCharacterOfPosition(n.getStart(sf));
+            const snippet = n.text.length > 60 ? n.text.slice(0, 57) + '...' : n.text;
+            out.matches.push({ file: rel, line: line + 1, kind: ts.isStringLiteral(n) ? 'string' : 'template', text: snippet });
+          }
+        }
+      }
+      ts.forEachChild(n, walk);
+    })(sf);
+  }
+  return out;
+}
+
 export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = null) {
   // Strip only an OUTER markdown fence around the whole op text; fences inside <<< >>> bodies (template literals) stay intact.
   let text = rawText.trim();
@@ -3184,7 +3244,8 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
     let m;
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
       cur = opRename(cur, m[1], m[2], m[3], extraOpts, session);
-      executedOps.push({ op: 'rename', file: m[1], from: m[2], to: m[3] });
+      const sm = findStringNameMatches(cur, m[2]);
+      executedOps.push({ op: 'rename', file: m[1], from: m[2], to: m[3], ...(sm.total ? { stringMatches: sm.matches, stringMatchTotal: sm.total } : {}) });
     } else if ((m = parseAddParamLine(line))) {
       cur = opAddParam(cur, m[1], m[2], m[3], m[4] || '_', extraOpts, session);
       executedOps.push({ op: 'addparam', file: m[1], func: m[2], param: m[3], call: m[4] || '_' });
@@ -3218,6 +3279,8 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
       if (!inBlock || !closed || !body.length) throw new Error(`Malformed @replace block for ${sym}`);
       cur = opReplaceSymbol(cur, relFile, sym, body.join('\n'));
       executedOps.push({ op: 'replace', file: relFile, symbol: sym });
+    } else if ((m = line.match(/^@move\s+(\S+)\s*->\s*(\S+)$/))) {
+      throw new Error(`File-level @move is not supported (it would need file deletion + import rewiring). Use the symbol form per export: "@move ${m[1]} <Symbol> -> ${m[2]}" (the destination file is created if missing). Only symbol moves are atomic and verified.`);
     } else {
       throw new Error(`Unrecognized TS-Op syntax: ${line.slice(0, 100)}`);
     }
@@ -3871,12 +3934,14 @@ export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
     elapsedMs: Date.now() - t0,
     timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
     executedOps,
+    warnings: [...collectOpWarnings(executedOps), ...baselineNoiseWarnings(delta)],
     changedFiles: diffInfo.changedFiles,
     writtenFiles,
     createdFiles,
     linesAdded: diffInfo.linesAdded,
     linesRemoved: diffInfo.linesRemoved,
     baselineErrors: delta.beforeCount,
+    baselineExternalNoise: delta.beforeExternalNoise,
     newTypeErrors: delta.newErrors.map((e) => e.formatted),
     policyViolations: [],
     diff: diffInfo.diff,
@@ -3942,7 +4007,9 @@ export function planTransactionOnDisk(rootDir, opsText, opts = {}) {
       fileImpacts,
     },
     executedOps: res.executedOps || [],
+    warnings: res.warnings || [],
     baselineErrors: res.baselineErrors ?? null,
+    baselineExternalNoise: res.baselineExternalNoise ?? 0,
     newTypeErrors: res.newTypeErrors || [],
     policyViolations: res.policyViolations || [],
     metrics: res.metrics,

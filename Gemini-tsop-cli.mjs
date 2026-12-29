@@ -709,6 +709,10 @@ async function runCli() {
           console.log('  New TypeScript Errors:');
           for (const e of res.newTypeErrors) console.log(`    - ${e}`);
         }
+        if (res.warnings?.length) {
+          console.log('  Warnings:');
+          for (const w of res.warnings) console.log(`    - ${w}`);
+        }
         if (res.diff) {
           console.log('--- Unified Diff ---');
           console.log(res.diff);
@@ -785,6 +789,10 @@ async function runCli() {
         if (res.newTypeErrors?.length) {
           console.log('  New TypeScript Errors:');
           for (const e of res.newTypeErrors) console.log(`    - ${e}`);
+        }
+        if (res.warnings?.length) {
+          console.log('  Warnings:');
+          for (const w of res.warnings) console.log(`    - ${w}`);
         }
       }
       if (!res.ok) process.exit(1);

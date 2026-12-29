@@ -125,3 +125,8 @@ All notable changes to `tsop-mcp` are documented in this file.
 - Polyglot `Op-Protocol v1.0` SDK with Python (`Py-Op`) and Rust (`Rs-Op`) adapters and JSON Schema validation.
 - Local watcher daemon, Ed25519 multi-key trust store, and Git PR compliance auditor (`tsop audit`).
 - 16 MCP tools over `stdio` + CLI (`tsop` / `tsop-mcp`).
+
+## [0.5.9]
+- rename dry-run/plan: new `warnings` + `executedOps[].stringMatches` list string/template literals that still contain the old name (never blocks, never edits). Test: Claude-v068-ts-test.mjs.
+- plan/apply: `baselineExternalNoise` + warning separate implicit-any (TS7006...) diagnostics caused by packages not loaded into the virtual FS (e.g. Hono under moduleResolution bundler) from real baseline errors. Gate behaviour unchanged. Test: Claude-v069-ts-test.mjs.
+- `@move <file> -> <file>` (file-level) now fails with an actionable message pointing to the symbol form instead of "Unrecognized TS-Op syntax". File-level move itself (needs deletion support in the atomic writer/journal) is still open.
