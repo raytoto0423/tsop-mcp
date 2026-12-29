@@ -1,0 +1,21 @@
+// v0.5.10: TS2591 (missing @types/node) counted as external noise; verify --typecheck splits noise.
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { planTransactionOnDisk, executeTransactionOnDisk, generateReceipt, verifyReceipt } from './Gemini-tsop-engine.mjs';
+let fail = 0;
+const ok = (c, m) => { if (!c) { fail++; console.error('FAIL:', m); } else console.log('ok:', m); };
+const d = mkdtempSync(join(tmpdir(), 'tsop-v0510-'));
+writeFileSync(join(d, 'tsconfig.json'), '{"compilerOptions":{"strict":true,"moduleResolution":"bundler","module":"esnext"}}');
+writeFileSync(join(d, 'a.ts'), "import { Hono } from 'some-missing-pkg';\nconst app = new Hono();\napp.use('*', async (c, next) => { await next(); });\nexport const price = process.env.X ? 1 : 2;\nconsole.log(process.argv);\n");
+const p = planTransactionOnDisk(d, '@rename a.ts price -> total');
+ok(p.ok && p.canApply, 'plan ok');
+ok(p.baselineErrors === p.baselineExternalNoise && p.baselineErrors >= 4, `all baseline errors are noise (${p.baselineErrors}/${p.baselineExternalNoise})`);
+const a = executeTransactionOnDisk(d, '@rename a.ts price -> total');
+ok(a.ok, 'apply ok');
+const rec = generateReceipt(d, { txId: a.txId, writeFile: false });
+const v = verifyReceipt(d, { receiptObj: rec.receipt || rec, typecheck: true });
+ok(v.ok && v.status === 'VERIFIED', 'verify --typecheck VERIFIED');
+ok(v.typecheckResult && v.typecheckResult.externalNoise === v.typecheckResult.errorCount, 'typecheckResult.externalNoise counted');
+ok(v.typecheckResult.errors.length === 0 && v.typecheckResult.warnings?.length === 1, 'noise moved out of errors into warnings');
+process.exit(fail ? 1 : 0);

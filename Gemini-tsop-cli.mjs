@@ -856,6 +856,7 @@ async function runCli() {
           if (res.typecheckResult && !res.typecheckResult.ok) {
             for (const e of res.typecheckResult.errors) console.error(`  - TSC ${e}`);
           }
+          for (const w of res.typecheckResult?.warnings || []) console.error(`  - NOTE ${w}`);
         }
         if (!res.ok) process.exit(1);
       }

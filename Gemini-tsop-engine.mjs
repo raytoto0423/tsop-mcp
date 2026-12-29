@@ -995,6 +995,8 @@ export class IncrementalTsSession {
 
     const errors = [];
     const IMPLICIT_ANY = new Set([7005, 7006, 7019, 7031, 7034]);
+    // Missing ambient type definitions (@types/node etc. are not loaded into the virtual FS): process/require/console/Buffer...
+    const MISSING_TYPES = new Set([2580, 2581, 2582, 2583, 2584, 2591, 2592, 2593]);
     for (const fn of this.vfs.keys()) {
       let unresolvedBare = false;
       const fileErrors = [];
@@ -1020,7 +1022,7 @@ export class IncrementalTsSession {
       // Bare packages (node_modules) are not loaded into the virtual FS, so callbacks typed by them fall back to
       // implicit any. Keep these in the delta gate (still compared before/after) but flag them as environment noise.
       for (const e of fileErrors) {
-        if (unresolvedBare && IMPLICIT_ANY.has(e.code)) e.externalNoise = true;
+        if ((unresolvedBare && IMPLICIT_ANY.has(e.code)) || MISSING_TYPES.has(e.code)) e.externalNoise = true;
         errors.push(e);
       }
     }
@@ -3180,7 +3182,7 @@ function parseAddParamLine(line) {
 export function baselineNoiseWarnings(delta) {
   const n = delta?.beforeExternalNoise || 0;
   if (!n) return [];
-  return [`baselineErrors includes ${n} implicit-any diagnostic(s) (TS7006/TS7031...) in files importing packages that are not loaded into TS-Op's virtual FS (node_modules). They also appear before the edit, so they are NOT caused by it and do not block apply; run tsc --noEmit in your project for the authoritative baseline.`];
+  return [`baselineErrors includes ${n} environment-noise diagnostic(s) (implicit-any TS7006/TS7031... in files importing unloaded node_modules packages, and missing ambient types such as TS2591 "process" when @types/node is absent). They also appear before the edit, so they are NOT caused by it and do not block apply; run tsc --noEmit in your project for the authoritative baseline.`];
 }
 
 export function collectOpWarnings(executedOps) {
@@ -4634,6 +4636,13 @@ export function verifyReceipt(rootDir, opts = {}) {
       baselineErrors: receipt.compilerCheck?.baselineErrors ?? 0,
       errors: tc.errors.slice(0, 10).map((e) => e.formatted),
     };
+    // Split environment noise (unloaded node_modules / missing @types) from real diagnostics, as plan/apply do.
+    const noise = tc.errors.filter((e) => e.externalNoise);
+    typecheckResult.externalNoise = noise.length;
+    typecheckResult.errors = tc.errors.filter((e) => !e.externalNoise).slice(0, 10).map((e) => e.formatted);
+    if (noise.length) {
+      typecheckResult.warnings = [`${noise.length} of ${tc.errors.length} diagnostic(s) are environment noise (TS7006/TS7031 from unloaded node_modules, TS2591 missing @types/node). They are part of the baseline and do not indicate a regression; run tsc --noEmit in your project for the authoritative result.`];
+    }
   }
 
   const hashOk = drifts.length === 0;

@@ -2,6 +2,12 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.10]
+
+### Fixed
+- **External-noise split**: missing ambient types (TS2580-2584, TS2591-2593, e.g. `process` without `@types/node`) are now counted as environment noise together with the implicit-any diagnostics, so `baselineExternalNoise` matches the real baseline.
+- **`verify --typecheck`**: `typecheckResult` now reports `externalNoise`, lists only real diagnostics in `errors`, and moves the noise into `warnings` (CLI prints them as NOTE), like plan/apply.
+
 ## [0.5.8]
 
 ### Fixed

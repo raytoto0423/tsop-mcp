@@ -17,6 +17,6 @@ ok(/File-level @move is not supported/.test(err) && /@move a\.ts <Symbol> -> lib
 const r = planTransactionOnDisk(d, '@rename a.ts price -> total');
 ok(r.ok && r.canApply, 'plan succeeds');
 ok(r.baselineErrors >= 2 && r.baselineExternalNoise === r.baselineErrors, 'implicit-any from unresolved package counted as external noise');
-ok(r.warnings.some((w) => /not loaded into TS-Op's virtual FS/.test(w)), 'warning explains the noise');
+ok(r.warnings.some((w) => /unloaded node_modules packages/.test(w)), 'warning explains the noise');
 ok(r.newTypeErrors.length === 0, 'no new errors');
 process.exit(fail ? 1 : 0);
