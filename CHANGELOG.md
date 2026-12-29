@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.8]
+
+### Fixed
+- **Py-Op `@rename`**: refuses (instead of silently breaking code) when a module that re-exports the symbol (`from .a import calc` in `__init__.py` or any chain module) is consumed under the old name elsewhere; refuses when the name or the target module is reached by string (`getattr/hasattr/setattr/delattr(.., 'name')`, `importlib.import_module('mod')`, `__import__`). Class-method renames now follow `from a import Foo as F` aliases (calls, instances, subclasses) while leaving unrelated same-named methods untouched.
+
 ## [Unreleased]
 
 ### Fixed (V6-01..V6-42)

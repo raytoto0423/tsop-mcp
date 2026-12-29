@@ -586,18 +586,24 @@ def _root_name_node(expr):
 
 
 _OTHER_CLS_HERE = False
+_CLS_ALIASES = set()
 _FILE_ALIASES = set()
 
 
 def setup_file_class_context(rel, tree, target_file, target_mod, target_stem, cls_name):
     """Decide whether the simple name `cls_name` in this file denotes the renamed class or an unrelated same-named class."""
-    global _OTHER_CLS_HERE, _FILE_ALIASES
+    global _OTHER_CLS_HERE, _FILE_ALIASES, _CLS_ALIASES
     _OTHER_CLS_HERE = False
     _FILE_ALIASES = set()
+    _CLS_ALIASES = set()
     if rel == target_file:
         return
     from_nodes, aliases = collect_module_refs(rel, tree, target_mod, target_stem)
     _FILE_ALIASES = set(aliases)
+    for fn0 in from_nodes:
+        for a0 in fn0.names:
+            if a0.name == cls_name and a0.asname and a0.asname != cls_name:
+                _CLS_ALIASES.add(a0.asname)
     from_ids = set(id(n) for n in from_nodes)
     local_cls = any(isinstance(n, ast.ClassDef) and n.name == cls_name for n in ast.walk(tree))
     imports_target = any(a.name in (cls_name, "*") for n in from_nodes for a in n.names)
@@ -824,6 +830,9 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
     if _OTHER_CLS_HERE:
         tn = tn - {cls_name}
         project_classes = set(project_classes) | {cls_name}
+    if _CLS_ALIASES:
+        tn = tn | _CLS_ALIASES
+        project_classes = set(project_classes) - _CLS_ALIASES
     if isinstance(expr, ast.Constant) or isinstance(expr, (ast.JoinedStr, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp, ast.DictComp, ast.SetComp)):
         return "other"
     if isinstance(expr, ast.Call):
@@ -935,6 +944,61 @@ def classify_receiver(expr, parents, project_classes, cls_name, in_target_file, 
     return "unknown"
 
 
+_DYNAMIC_ATTR_FUNCS = ("getattr", "hasattr", "setattr", "delattr")
+
+
+def _call_func_name(call):
+    f = call.func
+    if isinstance(f, ast.Name):
+        return f.id
+    if isinstance(f, ast.Attribute):
+        return f.attr
+    return None
+
+
+def reject_dynamic_refs(files, name, target_mod=None, target_stem=None, only_files=None):
+    """Refuse when the name (or the target module) is reached through a string, which a rename cannot follow."""
+    for rel, src in files.items():
+        if only_files is not None and rel not in only_files:
+            continue
+        tree = ast.parse(src, filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = _call_func_name(node)
+            if fn in _DYNAMIC_ATTR_FUNCS and len(node.args) >= 2:
+                a1 = node.args[1]
+                if isinstance(a1, ast.Constant) and a1.value == name:
+                    raise ValueError("Cannot safely rename '{}': {}:{} reaches it by string ({}(..., '{}')), which a rename cannot follow. Update that call manually first.".format(name, rel, node.lineno, fn, name))
+            if target_mod and fn in ("import_module", "__import__") and node.args:
+                a0 = node.args[0]
+                if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and module_matches(a0.value, target_mod, target_stem):
+                    raise ValueError("Cannot safely rename '{}': {}:{} imports the module by string ({}('{}')), so attribute uses of the name cannot be tracked.".format(name, rel, node.lineno, fn, a0.value))
+
+
+def reject_reexport_users(files, target_file, symbol, reexporters):
+    """A module that imports `symbol` from the target and exposes it must not be consumed under the old name elsewhere."""
+    for rx in reexporters:
+        rx_mod = rel_to_module(rx)
+        rx_stem = rx_mod.split(".")[-1] if rx_mod else ""
+        if not rx_mod:
+            continue
+        for rel, src in files.items():
+            if rel in (rx, target_file):
+                continue
+            tree = ast.parse(src, filename=rel)
+            fnodes, aliases = collect_module_refs(rel, tree, rx_mod, rx_stem)
+            hit = any(a.name in (symbol, "*") for n0 in fnodes for a in n0.names)
+            if not hit and aliases:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr == symbol and dotted_name(node.value) in aliases:
+                        hit = True
+                        break
+            if hit:
+                raise ValueError("Cannot safely rename '{}': {} re-exports it from {} and {} uses it through that module, so the old name would break there. Update the re-export chain manually first.".format(symbol, rx, target_file, rel))
+
+
+
 def op_rename(files, target_file, symbol, new_name):
     if target_file not in files:
         raise ValueError("Target Python file not found: {}".format(target_file))
@@ -971,6 +1035,7 @@ def op_rename(files, target_file, symbol, new_name):
                     if not (rel0 == target_file and cn.name == cls_name):
                         if _class_defines_name(cn, method_name):
                             other_owners.append(cn.name)
+        reject_dynamic_refs(files, method_name)
         project_classes.discard(cls_name)
         descendants = class_descendants(files, cls_name, target_file)
         _TARGET_NAMES.update(descendants)
@@ -1053,6 +1118,16 @@ def op_rename(files, target_file, symbol, new_name):
 
     if new_name != symbol and new_name in names_in_tree(tree0):
         raise ValueError("Cannot rename '{}' -> '{}': '{}' is already bound or used in {} (would silently merge or capture names).".format(symbol, new_name, new_name, target_file))
+
+    reject_dynamic_refs(files, symbol, target_mod, target_stem)
+    _reexporters = []
+    for _rel, _src in files.items():
+        if _rel == target_file:
+            continue
+        _fn1, _ = collect_module_refs(_rel, ast.parse(_src, filename=_rel), target_mod, target_stem)
+        if any(a.name == symbol and a.asname is None for n1 in _fn1 for a in n1.names):
+            _reexporters.append(_rel)
+    reject_reexport_users(files, target_file, symbol, _reexporters)
 
     next_files = dict(files)
     for rel, src in files.items():
