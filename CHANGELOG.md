@@ -2,6 +2,20 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.20]
+
+### Fixed (silent-corruption guards; all tsc-clean cases found by adversarial differential testing)
+- `@rename`: refuses a property rename that makes an object literal with spread get a duplicate key (a later value would silently overwrite an earlier one).
+- `@addparam` (optional/`call:_`): refuses when the function is passed as a callback (`arr.map(f)`, `bind`) whose caller could feed the new parameter.
+- `@addparam call:EXPR`: refuses when a free name in EXPR is shadowed at a call site.
+- `@reorderparam` / `@dropparam` / `@addparam call:EXPR`: refuse when a method is called through a structurally compatible interface/type literal that reference search cannot see.
+- `@move`: refuses TDZ-at-load (const/class/enum into a file that uses it at module load, directly or via helper); refuses moving `__dirname`/`__filename`/`import.meta`/relative-path code across directories; keeps `import './origin'` for consumers when the origin has top-level init code; no longer adds an unused import for a merely shadowing local.
+- `@organize`: does not re-sort imports when an imported local module has load-time side effects.
+- `@addimport`: no longer glues the import onto a trailing comment of a comment-only file.
+- Journal: `.tsop/` now gets a self-ignoring `.gitignore`, so `.tsop/journal.jsonl` no longer shows in the user's `git status`.
+
+Not yet fixed: Py-Op `@move` still drops the origin import for consumers when the origin has top-level side effects.
+
 ## [0.5.19]
 
 ### Changed

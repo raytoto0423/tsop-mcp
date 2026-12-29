@@ -33,7 +33,7 @@ import {
   renameSync,
   watch,
 } from 'node:fs';
-import { join, relative, dirname, resolve, extname, posix, isAbsolute } from 'node:path';
+import { join, relative, dirname, basename, resolve, extname, posix, isAbsolute } from 'node:path';
 import {
   createHash,
   generateKeyPairSync,
@@ -1738,6 +1738,45 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
       throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is already declared in scope at ${rel}. Choose a different name.`);
     }
   }
+  // v0.5.20 object-spread guard: renaming a property can make a literal key collide with a spread's key,
+  // so a later spread silently overwrites an earlier literal value ({ ...other, a: 1 } -> value of `b` lost).
+  if (oldSym && newName !== idNode.text && (oldSym.flags & (ts.SymbolFlags.Property | ts.SymbolFlags.Method | ts.SymbolFlags.Accessor))) {
+    const isOld = (p) => p === oldSym || !!(p.declarations && oldSym.declarations && p.declarations.some((d) => oldSym.declarations.includes(d)));
+    for (const psf of program.getSourceFiles()) {
+      if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
+      (function scan(n) {
+        if (ts.isObjectLiteralExpression(n) && n.properties.some((q) => ts.isSpreadAssignment(q))) {
+          const keys = (rename) => {
+            const out = [];
+            for (const q of n.properties) {
+              if (ts.isSpreadAssignment(q)) {
+                const t = checker.getTypeAtLocation(q.expression);
+                for (const p of checker.getPropertiesOfType(t)) out.push(rename && isOld(p) ? newName : p.getName());
+              } else if (q.name && (ts.isIdentifier(q.name) || ts.isStringLiteralLike(q.name))) {
+                const ps = checker.getSymbolAtLocation(q.name);
+                let hit = !!(ps && isOld(ps));
+                if (!hit && rename && q.name.text === idNode.text) {
+                  const ct = checker.getContextualType(n);
+                  const cp = ct && checker.getPropertyOfType(ct, q.name.text);
+                  hit = !!(cp && isOld(cp));
+                }
+                out.push(rename && hit ? newName : q.name.text);
+              }
+            }
+            return out;
+          };
+          const dup = (arr) => new Set(arr.filter((k, i) => arr.indexOf(k) !== i));
+          const before = dup(keys(false));
+          for (const k of dup(keys(true))) {
+            if (!before.has(k)) {
+              throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: object literal with spread in ${fromVPath(psf.fileName)} would get a duplicate key "${k}" so a later value silently overwrites an earlier one. Choose a different name.`);
+            }
+          }
+        }
+        ts.forEachChild(n, scan);
+      })(psf);
+    }
+  }
   // v0.5.18 re-export collision guard: if any module exposes the renamed symbol under its old name (directly, via
   // `export *`, or `export { x } from`) AND already exports `newName` from a different symbol, the rename would
   // silently change which binding wins (explicit export beats `export *`) without any type error.
@@ -1826,6 +1865,42 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
   return applySpans(filesMap, editsByFile);
 }
 
+// v0.5.20: findReferences only follows declared relations. A call through a structurally compatible type
+// (`type Runner = { calc(a, b): number }` receiving a class instance) is invisible to it, so changing the
+// parameter list of a method would leave such callers silently mis-ordered. Refuse when one exists.
+function assertNoStructuralCallers(program, filesMap, decls, funcName, opName) {
+  const first = decls[0];
+  if (!first || !first.parent || !(ts.isClassLike(first.parent) || ts.isInterfaceDeclaration(first.parent) || ts.isTypeLiteralNode(first.parent) || ts.isObjectLiteralExpression(first.parent))) return;
+  const mname = first.name && (ts.isIdentifier(first.name) || ts.isStringLiteralLike(first.name)) ? first.name.text : null;
+  if (!mname) return;
+  const checker = program.getTypeChecker();
+  let ownerType = null;
+  try {
+    if (ts.isClassLike(first.parent) && first.parent.name) ownerType = checker.getDeclaredTypeOfSymbol(checker.getSymbolAtLocation(first.parent.name));
+  } catch { /* ignore */ }
+  for (const psf of program.getSourceFiles()) {
+    if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
+    let bad = null;
+    (function walk(n) {
+      if (bad) return;
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === mname) {
+        const sym = checker.getSymbolAtLocation(n.expression.name);
+        const ds = (sym && sym.declarations) || [];
+        const sigDecl = ds.length && ds.every((d) => !decls.includes(d)) && ds.some((d) => ts.isMethodSignature(d) || ts.isPropertySignature(d));
+        if (sigDecl) {
+          let assignable = true;
+          try {
+            if (ownerType && typeof checker.isTypeAssignableTo === 'function') assignable = checker.isTypeAssignableTo(ownerType, checker.getTypeAtLocation(n.expression.expression));
+          } catch { /* conservative */ }
+          if (assignable) bad = fromVPath(psf.fileName);
+        }
+      }
+      ts.forEachChild(n, walk);
+    })(psf);
+    if (bad) throw new Error(`${opName} cannot safely change ${funcName}: ${bad} calls a method of the same name through a structurally compatible type (interface/type literal), which reference search cannot see. Update that type and its callers by hand, or add an explicit \`implements\`.`);
+  }
+}
+
 export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallArg = '_', extraOpts = {}, session = null) {
   relFile = normRelPath(relFile);
   if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
@@ -1838,6 +1913,7 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
   if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  if (defaultCallArg && defaultCallArg !== '_') assertNoStructuralCallers(program, filesMap, decls, funcName, '@addparam');
 
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
@@ -1938,6 +2014,18 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
     // omitted optional/defaulted ones must pad them with `void 0` (immune to a shadowed `undefined`).
     const implDecl = decls.find((d) => d.body) || decls[0];
     const oldParamCount = realParams(implDecl).filter((p) => !p.dotDotDotToken).length;
+    const callFreeIds = [];
+    {
+      const esf = ts.createSourceFile('__e.ts', `(${defaultCallArg});`, ts.ScriptTarget.ESNext, true);
+      (function w(n) {
+        if (ts.isIdentifier(n)) {
+          const par = n.parent;
+          const skip = par && ((ts.isPropertyAccessExpression(par) && par.name === n) || (ts.isPropertyAssignment(par) && par.name === n) || ts.isParameter(par) || (ts.isBindingElement(par) && par.name === n));
+          if (!skip && !callFreeIds.includes(n.text) && n.text !== 'undefined') callFreeIds.push(n.text);
+        }
+        ts.forEachChild(n, w);
+      })(esf);
+    }
     // Worklist: the function itself plus any `const g = f` aliases (their call sites are found via g).
     const symQueue = [{ fileName: vp, pos: nameNode.getStart(sf) }];
     const seenSyms = new Set([`${vp}:${nameNode.getStart(sf)}`]);
@@ -1996,6 +2084,20 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
               if (rd && decls.includes(rd)) sigParamCount = realParams(rd).filter((p) => !p.dotDotDotToken).length;
             } catch { /* fall back to the implementation count */ }
           }
+          // v0.5.20: a free identifier in `call:EXPR` must mean the same thing at this call site as at the declaration.
+          if (callFreeIds.length) {
+            const SF = ts.SymbolFlags.Value | ts.SymbolFlags.Alias;
+            const atCall = checker.getSymbolsInScope(callNode, SF);
+            const atDecl = checker.getSymbolsInScope(nameNode, SF);
+            for (const idName of callFreeIds) {
+              const cs = atCall.find((q) => q.getName() === idName);
+              const ds = atDecl.find((q) => q.getName() === idName);
+              if (cs && cs !== ds && !(cs.declarations || []).every((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()))) {
+                const lc = rSf.getLineAndCharacterOfPosition(callNode.getStart(rSf));
+                throw new Error(`@addparam cannot safely pass call:${defaultCallArg}: at ${rRel}:${lc.line + 1} the name "${idName}" refers to a different binding than at the declaration of ${funcName} (shadowed). Rename the local or use a literal.`);
+              }
+            }
+          }
           const pad = Math.max(0, sigParamCount - effective);
           const fill = pad ? Array(pad).fill('void 0').join(', ') : '';
           const callText = fill ? `${fill}, ${defaultCallArg}` : defaultCallArg;
@@ -2007,6 +2109,40 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
           } else {
             const lastArg = args[args.length - 1];
             addEdit(rRel, lastArg.getEnd(), lastArg.getEnd(), `, ${callText}`);
+          }
+        }
+      }
+    }
+  }
+  if (!(defaultCallArg && defaultCallArg !== '_')) {
+    // v0.5.20: an optional/defaulted new parameter is invisible at call sites, but a callback caller
+    // (arr.map(f), setTimeout(f), f.bind(...)) may feed an extra argument into it. Refuse unless the
+    // receiving signature provably passes no more arguments than the function had parameters.
+    const checker = program.getTypeChecker();
+    const implDecl = decls.find((d) => d.body) || decls[0];
+    const oldCount = realParams(implDecl).filter((p) => !p.dotDotDotToken).length;
+    const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+    for (const sym of refs) {
+      for (const ref of sym.references) {
+        if (ref.isDefinition) continue;
+        const rRel = fromVPath(ref.fileName);
+        if (!(rRel in filesMap)) continue;
+        const rSf = program.getSourceFile(ref.fileName);
+        if (findEnclosingCall(rSf, ref.textSpan.start, isConstructor)) continue;
+        const kind = classifyNonCallRef(rSf, ref.textSpan.start);
+        if (kind === 'method') throw new Error(`@addparam cannot safely add an optional parameter: ${funcName} is used with bind/call/apply in ${rRel}, so the new parameter could receive a caller-supplied value.`);
+        if (kind === 'value') {
+          const idn = deepestNodeAt(rSf, ref.textSpan.start);
+          let maxArgs = Infinity;
+          try {
+            const ct = idn && checker.getContextualType(idn);
+            const sigs = ct ? checker.getSignaturesOfType(ct, ts.SignatureKind.Call) : [];
+            if (sigs.length && sigs.every((g) => !g.declaration || !g.getParameters().some((q) => q.valueDeclaration && q.valueDeclaration.dotDotDotToken))) {
+              maxArgs = Math.max(...sigs.map((g) => g.getParameters().length));
+            }
+          } catch { /* unknown receiver: stay conservative */ }
+          if (maxArgs > oldCount) {
+            throw new Error(`@addparam cannot safely add an optional parameter: ${funcName} is passed as a callback in ${rRel}, and the caller may pass extra arguments (e.g. Array.map index) into the new parameter. Wrap the callback (x => ${funcName}(x)) first.`);
           }
         }
       }
@@ -2054,6 +2190,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
   if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  assertNoStructuralCallers(program, filesMap, decls, funcName, '@dropparam');
 
   const impl = decls.find((d) => d.body) || decls[0];
   const paramIdx = realParams(impl).findIndex((p) => p.name.getText(sf) === paramName);
@@ -2159,6 +2296,7 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
   if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  assertNoStructuralCallers(program, filesMap, decls, funcName, '@reorderparam');
 
   const impl = decls.find((d) => d.body) || decls[0];
   const implReal = realParams(impl);
@@ -2549,6 +2687,22 @@ function prependAfterShebang(text, header) {
   return text.slice(0, off) + header + text.slice(off);
 }
 
+// v0.5.20: does this top-level statement do work at module load (init code), beyond pure declarations?
+function stmtHasTopLevelSideEffect(st) {
+  if (ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)
+    || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st) || st.kind === ts.SyntaxKind.EmptyStatement) return false;
+  if (ts.isVariableStatement(st)) {
+    let eff = false;
+    (function w(n) {
+      if (eff || ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) { eff = true; return; }
+      ts.forEachChild(n, w);
+    })(st.declarationList);
+    return eff;
+  }
+  return true;
+}
+
 export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {}) {
   const normRel = (r) => {
     const n = posix.normalize(String(r).replace(/\\/g, '/'));
@@ -2640,6 +2794,22 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   const extStyle = detectImportExtStyle(filesMap, fromRel);
   const vfsLookup = new Set(Object.keys(filesMap).map(toVPath));
   vfsLookup.add(toVPath(toRel));
+
+  // v0.5.20: code that depends on its own module location changes meaning when the directory changes.
+  if (posix.dirname(fromRel) !== posix.dirname(toRel)) {
+    let locDep = null;
+    const walkLoc = (n) => {
+      if (locDep) return;
+      if (ts.isIdentifier(n) && (n.text === '__dirname' || n.text === '__filename') && !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)) locDep = n.text;
+      else if (ts.isMetaProperty(n) && n.keywordToken === ts.SyntaxKind.ImportKeyword) locDep = 'import.meta';
+      else if (ts.isCallExpression(n) && ((ts.isIdentifier(n.expression) && n.expression.text === 'require') || n.expression.kind === ts.SyntaxKind.ImportKeyword)
+        && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0]) && n.arguments[0].text.startsWith('.')) locDep = 'relative require/import()';
+      else if (ts.isStringLiteralLike(n) && /^\.\.?\//.test(n.text) && n.parent && ts.isCallExpression(n.parent) && ts.isPropertyAccessExpression(n.parent.expression) && /^(?:readFile|readFileSync|resolve|join|existsSync|createReadStream)$/.test(n.parent.expression.name.text)) locDep = `relative path "${n.text}"`;
+      ts.forEachChild(n, walkLoc);
+    };
+    for (const st of movedStmts) walkLoc(st);
+    if (locDep) throw new Error(`@move cannot safely move ${symbolName} from ${fromRel} to ${toRel}: it depends on its module location (${locDep}) and the directory changes, which would silently change runtime behavior. Keep it in the same directory or rewrite the path first.`);
+  }
 
   // 2. Analyze dependencies used by movedStmts
   const movedRefs = collectReferencedIdentifiers(movedStmts, fromSf);
@@ -2750,7 +2920,10 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   // 4. Update `fromRel`: remove movedStmts, export any helper referenced by toRel, and import symbolName if still used in fromRel
   const remainingStmts = fromSf.statements.filter((st) => !movedStmts.includes(st));
   const remainingRefs = collectReferencedIdentifiers(remainingStmts, fromSf);
-  const fromStillUsesMoved = remainingRefs.has(symbolName);
+  // v0.5.20: a local that merely shadows the moved name (`const x` inside another function) is not a use.
+  const fromStillUsesMoved = remainingRefs.has(symbolName) && collectFreeIdentifierNames(remainingStmts).has(symbolName);
+  // v0.5.20: top-level side effects in the origin (init code) must keep running for consumers that only imported the moved symbol.
+  const fromHasSideEffects = remainingStmts.some(stmtHasTopLevelSideEffect);
 
   const editsByFile = new Map();
   const addEdit = (rel, start, end, newText) => {
@@ -2799,6 +2972,54 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   const existingToDeclared = toSf ? collectDeclaredTopLevelNames(toSf) : new Map();
   if (existingToDeclared.has(symbolName)) {
     throw new Error(`@move conflict: ${toRel} already declares ${symbolName}`);
+  }
+  // v0.5.20: const/let/class/enum are not hoisted and the moved code is appended at the END of the destination, so any
+  // load-time use of the symbol there (directly or through a helper called at load time) would hit the TDZ.
+  if (toSf && movedStmts.some((st) => !ts.isFunctionDeclaration(st) && !ts.isInterfaceDeclaration(st) && !ts.isTypeAliasDeclaration(st))) {
+    const tainted = new Set([symbolName]);
+    const declName = (st) => (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name ? st.name.text
+      : ts.isVariableStatement(st) && st.declarationList.declarations.length === 1 && ts.isIdentifier(st.declarationList.declarations[0].name) ? st.declarationList.declarations[0].name.text : null;
+    const mentions = (nodes, names) => {
+      let hit = null;
+      const w = (n, evalOnly) => {
+        if (hit) return;
+        if (evalOnly && (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n))) return;
+        if (ts.isIdentifier(n) && names.has(n.text)) {
+          const par = n.parent;
+          const isDeclName = par && par.name === n && (ts.isVariableDeclaration(par) || ts.isFunctionDeclaration(par) || ts.isClassDeclaration(par));
+          const isMember = par && ts.isPropertyAccessExpression(par) && par.name === n;
+          if (!isDeclName && !isMember && !ts.isImportSpecifier(par) && !ts.isImportClause(par)) hit = n.text;
+        }
+        ts.forEachChild(n, (c) => w(c, evalOnly));
+      };
+      for (const nd of nodes) w(nd, false);
+      return hit;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const st of toSf.statements) {
+        if (ts.isImportDeclaration(st)) continue;
+        const nm = declName(st);
+        if (!nm || tainted.has(nm)) continue;
+        if (mentions([st], tainted)) { tainted.add(nm); changed = true; }
+      }
+    }
+    let evalHit = null;
+    for (const st of toSf.statements) {
+      if (ts.isImportDeclaration(st) || ts.isFunctionDeclaration(st) || ts.isExportDeclaration(st)) continue;
+      const w = (n) => {
+        if (evalHit) return;
+        if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return;
+        if (ts.isIdentifier(n) && tainted.has(n.text)) {
+          const par = n.parent;
+          const isDeclName = par && par.name === n && (ts.isVariableDeclaration(par) || ts.isFunctionDeclaration(par) || ts.isClassDeclaration(par));
+          if (!isDeclName && !(par && ts.isPropertyAccessExpression(par) && par.name === n)) evalHit = n.text;
+        }
+        ts.forEachChild(n, w);
+      };
+      w(st);
+    }
+    if (evalHit) throw new Error(`@move cannot safely move ${symbolName} into ${toRel}: ${toRel} uses "${evalHit}" while the module loads, and the moved declaration is appended at the end of the file (temporal dead zone / undefined at load time). Reorder ${toRel} or move it by hand.`);
   }
 
   // Filter out imports already present in toRel
@@ -3008,7 +3229,8 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
         if (kept.length === 0 && !st.importClause.name) {
           let end = st.getEnd();
           if (src[end] === '\n') end++;
-          addEdit(rel, st.getStart(sf), end, '');
+          // Keep the module load (and its init side effects) when the origin does work at import time.
+          addEdit(rel, st.getStart(sf), end, fromHasSideEffects ? `import '${spec}';\n` : '');
         } else if (kept.length === 0 && st.importClause.name) {
           // Keep default import only: `import Def from '...'`
           addEdit(rel, st.getStart(sf), st.getEnd(), `import ${isWholeType ? 'type ' : ''}${st.importClause.name.text} from '${spec}';`);
@@ -3095,7 +3317,20 @@ export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session 
     const vp = toVPath(rel);
     // v0.5.13: a file with side-effect imports (`import './polyfill'`) depends on import ORDER (ESM init), so only
     // remove unused imports there (mode RemoveUnused) instead of re-sorting; and keep `{ a, b }` spacing.
-    const hasSideEffect = /^\s*import\s*['"]/m.test(filesMap[rel]);
+    let hasSideEffect = /^\s*import\s*['"]/m.test(filesMap[rel]);
+    if (!hasSideEffect) {
+      // v0.5.20: importing a LOCAL module that does work at load time (sets globals, registers, ...) also makes import order significant.
+      const vfsOrg = new Set(Object.keys(filesMap).map(toVPath));
+      try {
+        for (const spec of ts.preProcessFile(filesMap[rel], true, true).importedFiles.map((f) => f.fileName)) {
+          const rv = resolveAnySpecVPath(toVPath(rel), spec, vfsOrg, extraOpts || {});
+          const tr = rv && fromVPath(rv);
+          if (!tr || typeof filesMap[tr] !== 'string') continue;
+          const tsf = ts.createSourceFile(tr, filesMap[tr], ts.ScriptTarget.ESNext, true);
+          if (tsf.statements.some(stmtHasTopLevelSideEffect)) { hasSideEffect = true; break; }
+        }
+      } catch { /* keep default */ }
+    }
     const fmt = { insertSpaceAfterCommaDelimiter: true, insertSpaceAfterOpeningAndBeforeClosingNonemptyBraces: true, semicolons: 'ignore' };
     const changes = service.organizeImports(
       hasSideEffect ? { type: 'file', fileName: vp, mode: ts.OrganizeImportsMode.RemoveUnused } : { type: 'file', fileName: vp },
@@ -3333,6 +3568,8 @@ export function opAddImport(filesMap, relFile, importText) {
   }
   const first = sf.statements[0];
   const at = first ? first.getStart(sf) : src.length;
+  // v0.5.20: comment-only file without a trailing newline — the import must not be glued onto (and commented out by) the last comment line.
+  if (!first && src.length && !/\n$/.test(src)) return { ...filesMap, [relFile]: src + eol + line + eol };
   return { ...filesMap, [relFile]: src.slice(0, at) + line + eol + src.slice(at) };
 }
 
@@ -3790,7 +4027,13 @@ export function readJournalEntries(journalFile) {
 }
 
 export function appendJournalEntry(journalFile, entry) {
-  mkdirSync(dirname(journalFile), { recursive: true });
+  const jdir = dirname(journalFile);
+  const jdirNew = !existsSync(jdir);
+  mkdirSync(jdir, { recursive: true });
+  // Keep the journal dir out of the user's git working tree (self-ignoring dir, like .pytest_cache).
+  if (jdirNew && basename(jdir) === '.tsop') {
+    try { writeFileSync(join(jdir, '.gitignore'), '*\n', { encoding: 'utf8', flag: 'wx' }); } catch {}
+  }
   appendFileSync(journalFile, JSON.stringify(entry) + '\n', 'utf8');
 }
 
