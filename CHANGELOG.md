@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.21]
+
+### Fixed
+- Py-Op `@move`: when the source module still has top-level side effects (calls, loops, non-literal assignments), a consumer whose only imported name was moved keeps importing the source module (`import a as _tsop_keep_a  # noqa: F401`), so that init code still runs. Pure modules get no extra import.
+
 ## [0.5.20]
 
 ### Fixed (silent-corruption guards; all tsc-clean cases found by adversarial differential testing)

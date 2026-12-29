@@ -1689,6 +1689,37 @@ def _norm_rel(p):
     return n[2:] if n.startswith("./") else n
 
 
+def _is_pure_expr(n):
+    if isinstance(n, (ast.Constant, ast.Name)):
+        return True
+    if isinstance(n, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_pure_expr(e) for e in n.elts)
+    if isinstance(n, ast.Dict):
+        return all(k is None or _is_pure_expr(k) for k in n.keys) and all(_is_pure_expr(v) for v in n.values)
+    if isinstance(n, ast.Attribute):
+        return _is_pure_expr(n.value)
+    return False
+
+
+def module_has_side_effects(tree):
+    """True when a module's top level runs anything beyond defs/classes/imports/literal constants."""
+    for st in tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.Pass)):
+            continue
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant):
+            continue
+        if isinstance(st, ast.Assign) and _is_pure_expr(st.value):
+            continue
+        if isinstance(st, ast.AnnAssign) and (st.value is None or _is_pure_expr(st.value)):
+            continue
+        if isinstance(st, ast.If):
+            t = st.test
+            if (isinstance(t, ast.Name) and t.id == "TYPE_CHECKING") or (isinstance(t, ast.Attribute) and t.attr == "TYPE_CHECKING"):
+                continue
+        return True
+    return False
+
+
 def op_move(files, from_file, symbol, to_file):
     from_file = _norm_rel(from_file)
     if from_file not in files:
@@ -1802,6 +1833,10 @@ def op_move(files, from_file, symbol, to_file):
                 future_lines.append("from __future__ import {}".format(a.name))
     next_files = dict(files)
     next_files[from_file] = new_from_src
+    try:
+        source_has_side_effects = module_has_side_effects(ast.parse(new_from_src, filename=from_file))
+    except SyntaxError:
+        source_has_side_effects = False
 
     existing_to = files.get(to_file, "")
     if existing_to and not existing_to.endswith("\n\n"):
@@ -1868,6 +1903,15 @@ def op_move(files, from_file, symbol, to_file):
                 "{} as {}".format(a.name, a.asname) if a.asname else a.name for a in matching
             )
             replacement_lines = []
+            if source_has_side_effects and not others and rel != from_file and imp.module:
+                # The source module runs top-level code; keep importing it so that code still runs for this consumer.
+                _ind0 = lines[s_idx][: len(lines[s_idx]) - len(lines[s_idx].lstrip())] if s_idx < len(lines) else ""
+                _alias = "_tsop_keep_" + imp.module.replace(".", "_")
+                if (imp.level or 0) > 0:
+                    _pkg, _, _leaf = imp.module.rpartition(".")
+                    replacement_lines.append("{}from {}{} import {} as {}  # noqa: F401 - kept for import side effects\n".format(_ind0, "." * imp.level, _pkg, _leaf, _alias))
+                else:
+                    replacement_lines.append("{}import {} as {}  # noqa: F401 - kept for import side effects\n".format(_ind0, imp.module, _alias))
             indent = lines[s_idx][: len(lines[s_idx]) - len(lines[s_idx].lstrip())] if s_idx < len(lines) else ""
             if others:
                 other_spec = ", ".join(
