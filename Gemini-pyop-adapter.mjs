@@ -40,16 +40,36 @@ const PY_IGNORE_DIRS = new Set([
 ]);
 
 let cachedPythonBin = null;
+let cachedPythonVer = null;
+// Picks the NEWEST Python 3 among TSOP_PYTHON / python / python3 / py (not just the first on PATH),
+// so syntax newer than an old PATH-first interpreter (e.g. `match`, 3.10+) is not rejected as "invalid syntax".
 export function detectPythonBinary() {
   if (cachedPythonBin) return cachedPythonBin;
-  for (const bin of ['python', 'python3', 'py']) {
-    const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
-    if (r.status === 0) {
-      cachedPythonBin = bin;
-      return bin;
-    }
+  const cands = [process.env.TSOP_PYTHON, 'python', 'python3', 'py'].filter(Boolean);
+  if (process.platform === 'win32') { // Windows py launcher: also consider every installed interpreter it lists
+    const l = spawnSync('py', ['-0p'], { encoding: 'utf8', timeout: 5000 });
+    if (l.status === 0) for (const m of String(l.stdout || '').matchAll(/^\s*-\S+\s+(\S.*?python(?:w)?\.exe)\s*$/gim)) cands.push(m[1].trim());
   }
-  return null;
+  let best = null;
+  for (const bin of cands) {
+    const r = spawnSync(bin, ['-c', 'import sys;print("%d.%d.%d"%sys.version_info[:3])'], { encoding: 'utf8', timeout: 5000 });
+    if (r.status !== 0) continue;
+    const v = String(r.stdout || '').trim().split('.').map(Number);
+    if (v.length < 3 || v.some(Number.isNaN) || v[0] < 3) continue;
+    if (bin === process.env.TSOP_PYTHON) { best = { bin, v }; break; } // explicit override wins
+    if (!best || v[0] > best.v[0] || (v[0] === best.v[0] && (v[1] > best.v[1] || (v[1] === best.v[1] && v[2] > best.v[2])))) best = { bin, v };
+  }
+  if (!best) return null;
+  cachedPythonBin = best.bin;
+  cachedPythonVer = best.v;
+  return best.bin;
+}
+export function detectPythonVersion() { detectPythonBinary(); return cachedPythonVer ? cachedPythonVer.join('.') : null; }
+function oldPyHint() {
+  const v = cachedPythonVer;
+  return v && (v[0] === 3 && v[1] < 10)
+    ? ` Hint: the Python in use is ${v.join('.')}; files using newer syntax (e.g. match statements, 3.10+) fail to parse. Install a newer Python or set TSOP_PYTHON to its path.`
+    : '';
 }
 
 export function loadPythonProjectFromDisk(rootDir, opts = {}) {
@@ -196,7 +216,7 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
       executedOps: [],
       changedFiles: [],
       newTypeErrors: [],
-      message: `Py-Op error: ${workerRes.error}`,
+      message: `Py-Op error: ${workerRes.error}${/syntax/i.test(String(workerRes.error)) ? oldPyHint() : ""}`,
     };
   }
 
@@ -216,7 +236,7 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
       newTypeErrors: workerRes.newErrors || [],
       diff: diffInfo.diff,
       metrics: diffInfo.metrics,
-      message: `Py-Op transaction aborted & rolled back: ${(workerRes.newErrors || []).length} Python syntax error(s) detected.`,
+      message: `Py-Op transaction aborted & rolled back: ${(workerRes.newErrors || []).length} Python syntax error(s) detected.${oldPyHint()}`,
     };
   }
 

@@ -916,7 +916,20 @@ export class IncrementalTsSession {
         }),
     };
 
+    this._host = host;
     this.service = ts.createLanguageService(host, this.docRegistry);
+  }
+
+  // Throws away the incremental program/document cache. A long-lived language service can keep stale
+  // semantic state for files it did not re-check (observed on zod: false TS2339 in an untouched test file
+  // after many prior edits), so a rejection must be confirmed against a cold program before it is trusted.
+  resetService() {
+    try { this.service.dispose(); } catch { /* ignore */ }
+    this.docRegistry = ts.createDocumentRegistry();
+    this.service = ts.createLanguageService(this._host, this.docRegistry);
+    this._diagCache.clear();
+    for (const k of this.vfs.keys()) this.versions.set(k, sha256(this.vfs.get(k) + '\0' + (this._epoch = (this._epoch || 0) + 1)));
+    this._recomputeFingerprint();
   }
 
   _rebuildDirIndex() {
@@ -1061,10 +1074,25 @@ export function typecheckFiles(filesMap, extraOpts = {}, session = null) {
 
 export function computeDiagnosticDelta(beforeFiles, afterFiles, extraOpts = {}, session = null) {
   const s = session || new IncrementalTsSession(beforeFiles, extraOpts);
-  s.sync(beforeFiles);
-  const before = s.collectDiagnostics();
-  s.sync(afterFiles);
-  const after = s.collectDiagnostics();
+  const run = () => {
+    s.sync(beforeFiles);
+    const b = s.collectDiagnostics();
+    s.sync(afterFiles);
+    return { before: b, after: s.collectDiagnostics() };
+  };
+  let { before, after } = run();
+  const countNew = () => {
+    const c = new Map();
+    for (const e of before.errors) c.set(e.key, (c.get(e.key) || 0) + 1);
+    let n = 0;
+    for (const e of after.errors) { const p = c.get(e.key) || 0; if (p > 0) c.set(e.key, p - 1); else n++; }
+    return n;
+  };
+  if (session && countNew() > 0) {
+    // Confirm on a cold program: warm incremental state can yield false-positive diagnostics.
+    s.resetService();
+    ({ before, after } = run());
+  }
 
   const beforeCounts = new Map();
   for (const e of before.errors) {
@@ -3879,10 +3907,14 @@ export function planTransactionOnDisk(rootDir, opsText, opts = {}) {
   // Extract per-file hunk summary from unified diff
   const fileImpacts = [];
   if (res.diff) {
-    const chunks = res.diff.split(/^--- a\//m).slice(1);
+    // Split on `--- a/<file>` and `--- /dev/null` (created files, e.g. @move targets) so created files are listed
+    // and their lines are not mis-attributed to the preceding file.
+    const chunks = res.diff.split(/^--- (?=a\/|\/dev\/null)/m).slice(1);
     for (const c of chunks) {
       const lines = c.split('\n');
-      const file = (lines[0] || '').trim();
+      const file = lines[0].startsWith('/dev/null')
+        ? String(lines[1] || '').replace(/^\+\+\+ b\//, '').trim()
+        : lines[0].replace(/^a\//, '').trim();
       let added = 0;
       let removed = 0;
       let hunks = 0;
