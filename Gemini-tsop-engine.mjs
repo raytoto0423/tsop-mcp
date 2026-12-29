@@ -43,10 +43,12 @@ import {
   verify as cryptoVerify,
 } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
+import { createRequire, enableCompileCache } from 'node:module';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
+// v0.5.16: V8 compile cache cuts cold start (typescript.js is ~9MB of JS to parse) on every new process.
+try { if (!process.env.TSOP_NO_COMPILE_CACHE && typeof enableCompileCache === 'function') enableCompileCache(); } catch { /* optional */ }
 
 function loadTypeScript() {
   const candidates = [
@@ -89,6 +91,9 @@ const LIB_CACHE = new Map();
 
 function readLib(fileName) {
   if (LIB_CACHE.has(fileName)) return LIB_CACHE.get(fileName);
+  // v0.5.16: virtual project paths ('/repo/...') never exist on disk; module resolution probes thousands of
+  // them, and each failed readFileSync throws. Skip the disk for those.
+  if (typeof fileName === 'string' && (fileName === '/repo' || fileName.startsWith('/repo/'))) return undefined;
   try {
     const text = readFileSync(fileName, 'utf8');
     LIB_CACHE.set(fileName, text);
@@ -878,6 +883,25 @@ export class IncrementalTsSession {
     // v0.5.14: module resolution probes thousands of non-existent paths; memoize the disk lookups per service.
     const nmMapCache = new Map();
     const nmDirCache = new Map();
+    // v0.5.16: answer existence probes from one readdir per parent directory instead of one syscall per probe.
+    const fold = process.platform === 'win32' || process.platform === 'darwin';
+    const listCache = new Map();
+    const listing = (dir) => {
+      let l = listCache.get(dir);
+      if (l === undefined) {
+        try { l = new Set(readdirSync(dir).map((n) => (fold ? n.toLowerCase() : n))); } catch { l = null; }
+        listCache.set(dir, l);
+      }
+      return l;
+    };
+    const fastExists = (full) => {
+      const dir = dirname(full);
+      if (dir === full) return existsSync(full);
+      const l = listing(dir);
+      if (l === null) return false;
+      const base = full.slice(dir.length).replace(/^[\\/]+/, '');
+      return l.has(fold ? base.toLowerCase() : base);
+    };
     const nmMap = (vp) => {
       if (typeof vp !== 'string') return undefined;
       if (nmMapCache.has(vp)) return nmMapCache.get(vp);
@@ -890,7 +914,7 @@ export class IncrementalTsSession {
       let rest;
       if (vp.startsWith(NM_PREFIX)) rest = vp.slice(NM_PREFIX.length);
       else { const i = vp.indexOf('/node_modules/'); if (i < 0 || !vp.startsWith(VIRTUAL_ROOT + '/')) return undefined; rest = vp.slice(i + '/node_modules/'.length); }
-      for (const d of nmDirs) { const full = join(d, rest); if (existsSync(full)) return full; }
+      for (const d of nmDirs) { const full = join(d, rest); if (fastExists(full)) return full; }
       return undefined;
     };
     const nmRead = (vp) => { const full = nmMap(vp); if (!full) return undefined; try { if (statSync(full).isFile()) return readLib(full); } catch { /* ignore */ } return undefined; };

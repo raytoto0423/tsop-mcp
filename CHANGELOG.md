@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.16]
+
+### Performance
+- Cold plan/apply faster (~25% on the 25-file Hono bench T1: 3.08s -> ~2.3s): virtual `/repo/...` probes no longer hit the disk, `node_modules` existence checks use one cached `readdir` per directory, and Node's V8 compile cache is enabled (disable with `TSOP_NO_COMPILE_CACHE=1`).
+
 ## [0.5.15]
 
 ### Fixed
