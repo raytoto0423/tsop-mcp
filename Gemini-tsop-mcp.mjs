@@ -48,7 +48,7 @@ const SERVER_INFO = {
 const SERVER_INSTRUCTIONS_FULL = [
   'tsop-mcp: local, compiler-backed refactoring (TS via tsc, Python via ast, Rust via rustc); atomic rollback; no telemetry.',
   'Flow: tsop_route (TS) -> map (tsop_map TS / tsop_py_map Python / tsop_poly_map mixed+Rust) -> tsop_inspect / tsop_plan -> apply.',
-  'Apply: one TS op -> tsop_rename/signature/move; 2+ TS ops, @organize, @replace -> tsop_apply; Python -> tsop_py_apply; Rust/mixed/signed -> tsop_poly_apply.',
+  'Apply: one TS op -> tsop_rename/signature/move; 2+ TS ops, @organize, @replace/@patch/@create/@addimport -> tsop_apply; Python -> tsop_py_apply; Rust/mixed/signed -> tsop_poly_apply.',
   'After: tsop_verify (receipts), tsop_audit (PR gate), tsop_undo, tsop_history.',
 ].join('\n');
 const SERVER_INSTRUCTIONS_LITE = [
@@ -93,14 +93,17 @@ const TOOLS = [
   },
   {
     name: 'tsop_apply',
-    description: 'Atomic batch of TS-Ops (or @organize/@replace) with tsc verification, policy guardrails, journal and auto-rollback. For a single rename/signature/move use the shortcut tools. TS only.\n' +
+    description: 'Atomic batch of TS-Ops (or @organize/@replace/@patch/@create/@addimport) with tsc verification, policy guardrails, journal and auto-rollback. For a single rename/signature/move use the shortcut tools. TS only.\n' +
       '@rename FILE SYMBOL -> NEW\n' +
       '@addparam FILE TARGET (param: Type) [call:EXPR]\n' +
       '@dropparam FILE TARGET PARAM\n' +
       '@reorderparam FILE TARGET p1,p2,...\n' +
       '@move FROM_FILE SYMBOL -> TO_FILE\n' +
       '@organize FILE_OR_STAR\n' +
-      '@replace FILE SYMBOL\\n<<<\\nTS_CODE\\n>>>',
+      '@replace FILE SYMBOL\\n<<<\\nTS_CODE\\n>>>\n' +
+      '@patch FILE SYMBOL\\n<<<\\nOLD_SNIPPET\\n===\\nNEW_SNIPPET\\n>>>  (edit inside a symbol; OLD must be unique)\n' +
+      '@create NEWFILE.ts\\n<<<\\nTS_CODE\\n>>>\n' +
+      '@addimport FILE import { x } from \'./mod\'',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, ops: { type: 'string', description: 'TS-Ops, one per line.' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'ops']),
   },

@@ -453,7 +453,7 @@ export const builtInAdapters = [
     id: 'typescript',
     name: 'TS-Op (TypeScript Compiler API)',
     extensions: ['.ts', '.tsx', '.mts', '.cts'],
-    supportedOps: ['@rename', '@addparam', '@dropparam', '@reorderparam', '@move', '@organize', '@replace'],
+    supportedOps: ['@rename', '@addparam', '@dropparam', '@reorderparam', '@move', '@organize', '@replace', '@patch', '@create', '@addimport'],
     detect: () => ({ available: true, version: `TypeScript ${ts.version}` }),
     map: (rootDir, opts = {}) => {
       const proj = loadProjectFromDisk(rootDir, { subDir: opts.subDir, useDiskCache: true });

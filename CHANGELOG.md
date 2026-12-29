@@ -2,6 +2,13 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.12]
+
+### Added
+- **`@create FILE.ts <<< code >>>`**: create a new TypeScript file inside `tsop_apply` (refuses existing files, case-collisions, protected dirs, non-TS). Later ops in the same batch can target it.
+- **`@addimport FILE import ...`**: add an import; merges names into an existing import of the same module, no-op if already present, errors on a local-name clash from another module.
+- **`@patch FILE Symbol|Class.member <<< old === new >>>`**: replace one unique snippet inside a symbol instead of resending the whole body (the old/new text are separated by a line containing only `===`). Fails if the snippet is missing or ambiguous.
+
 ## [0.5.11]
 
 ### Fixed

@@ -10,6 +10,9 @@
 //      @move <fromFile> <Symbol> -> <toFile>
 //      @organize <file|*>
 //      @replace <file> <Symbol|Class.member> <<< ... >>>
+//      @patch <file> <Symbol|Class.member> <<< old\n===\nnew >>>   (v0.5.12: edit a snippet inside a symbol)
+//      @create <file.ts> <<< ... >>>   (v0.5.12: new file)
+//      @addimport <file> import { a } from './x'   (v0.5.12)
 //  - Persistent Incremental ts.LanguageService Session Cache + O(1) dir index + Diagnostic Snapshot Cache
 //  - Atomic pre/post tsc diagnostic delta verification & automatic rollback
 //  - Policy Guardrails (maxChangedFiles, protectedPaths, forbidTsIgnore, forbidExplicitAny)
@@ -3144,7 +3147,110 @@ export function opReplaceSymbol(filesMap, relFile, symbolName, newCode) {
     }
   }
   if (start < 0) throw new Error(`Symbol not found for replace: ${symbolName} in ${relFile}`);
-  return { ...filesMap, [relFile]: src.slice(0, start) + newCode.trim() + src.slice(end) };
+  const code = typeof newCode === 'function' ? newCode(src.slice(start, end)) : newCode.trim();
+  return { ...filesMap, [relFile]: src.slice(0, start) + code + src.slice(end) };
+}
+
+// v0.5.12 @patch: replace ONE snippet inside a symbol (function / Class.member / ...) instead of resending the whole body.
+export function opPatchSymbol(filesMap, relFile, symbolName, oldSnippet, newSnippet) {
+  if (!oldSnippet.trim()) throw new Error(`@patch ${symbolName}: the text before === is empty`);
+  return opReplaceSymbol(filesMap, relFile, symbolName, (cur) => {
+    const count = cur.split(oldSnippet).length - 1;
+    if (count === 0) throw new Error(`@patch ${symbolName}: the snippet to replace was not found inside ${symbolName} in ${relFile} (exact text incl. whitespace must match). Use @replace for the whole symbol.`);
+    if (count > 1) throw new Error(`@patch ${symbolName}: the snippet matches ${count} places inside ${symbolName}; include more surrounding lines so it is unique.`);
+    return cur.replace(oldSnippet, () => newSnippet);
+  });
+}
+
+function assertNewTsPath(filesMap, relFile, opName) {
+  if (!relFile || /^([a-zA-Z]:|[\\/])/.test(relFile)) throw new Error(`${opName} path "${relFile}" must be project-relative.`);
+  const segs = relFile.split('/');
+  if (segs.some((seg) => { const l = seg.toLowerCase().replace(/[. ]+$/, ''); return seg === '..' || l === '.git' || l === '.tsop' || l === 'node_modules'; })) {
+    throw new Error(`${opName} path "${relFile}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
+  }
+  if (!/\.(?:ts|tsx|mts|cts)$/.test(relFile) || /\.d\.[cm]?ts$/.test(relFile)) throw new Error(`${opName} only creates TypeScript source files (.ts/.tsx/.mts/.cts, not .d.ts): ${relFile}`);
+  const lower = relFile.toLowerCase();
+  for (const k of Object.keys(filesMap)) {
+    if (k === relFile) throw new Error(`${opName} refused: ${relFile} already exists (use @replace / @patch to change it).`);
+    if (k.toLowerCase() === lower) throw new Error(`${opName} path "${relFile}" collides with existing file "${k}" differing only by letter case.`);
+  }
+}
+
+// v0.5.12 @create: new TS file with the given content (fails if it exists).
+export function opCreateFile(filesMap, relFile, content) {
+  assertNewTsPath(filesMap, relFile, '@create');
+  const body = content.replace(/\s+$/, '');
+  return { ...filesMap, [relFile]: body + '\n' };
+}
+
+// v0.5.12 @addimport: add an import to a file; merges into an existing import of the same module, no-op if already imported.
+export function opAddImport(filesMap, relFile, importText) {
+  if (!filesMap[relFile]) throw new Error(`Unknown file: ${relFile}`);
+  const src = filesMap[relFile];
+  const wantSf = ts.createSourceFile('__imp.ts', importText, ts.ScriptTarget.ESNext, true);
+  const want = wantSf.statements;
+  if (want.length !== 1 || !ts.isImportDeclaration(want[0])) throw new Error(`@addimport expects exactly one import statement, got: ${importText.slice(0, 80)}`);
+  const imp = want[0];
+  const mod = imp.moduleSpecifier.text;
+  const sf = ts.createSourceFile(relFile, src, ts.ScriptTarget.ESNext, true);
+  const imports = sf.statements.filter(ts.isImportDeclaration);
+  const wantNamed = imp.importClause?.namedBindings && ts.isNamedImports(imp.importClause.namedBindings) ? imp.importClause.namedBindings.elements : null;
+  const wantDefault = imp.importClause?.name?.text;
+  const wantTypeOnly = !!imp.importClause?.isTypeOnly;
+  const same = imports.filter((d) => d.moduleSpecifier.text === mod && !!d.importClause?.isTypeOnly === wantTypeOnly && d.importClause);
+  const decl = (d) => d.importClause;
+  // Already fully present?
+  const haveNames = new Set();
+  let haveDefault = null;
+  for (const d of imports) {
+    if (d.moduleSpecifier.text !== mod || !!d.importClause?.isTypeOnly !== wantTypeOnly) continue;
+    if (d.importClause?.name) haveDefault = d.importClause.name.text;
+    const nb = d.importClause?.namedBindings;
+    if (nb && ts.isNamedImports(nb)) for (const e of nb.elements) haveNames.add(e.propertyName ? `${e.propertyName.text} as ${e.name.text}` : e.name.text);
+    if (nb && ts.isNamespaceImport(nb)) haveNames.add('* as ' + nb.name.text);
+  }
+  const wantKeys = [];
+  if (wantDefault) wantKeys.push(['default', wantDefault]);
+  if (wantNamed) for (const e of wantNamed) wantKeys.push(['named', e.propertyName ? `${e.propertyName.text} as ${e.name.text}` : e.name.text]);
+  const wantNs = imp.importClause?.namedBindings && ts.isNamespaceImport(imp.importClause.namedBindings) ? '* as ' + imp.importClause.namedBindings.name.text : null;
+  if (!imp.importClause) {
+    if (imports.some((d) => !d.importClause && d.moduleSpecifier.text === mod)) return filesMap; // side-effect import already there
+  } else {
+    const missingNamed = wantKeys.filter(([k, v]) => k === 'named' && !haveNames.has(v));
+    const missingDefault = wantDefault && haveDefault !== wantDefault;
+    const missingNs = wantNs && !haveNames.has(wantNs);
+    if (!missingNamed.length && !missingDefault && !missingNs) return filesMap;
+    // Merge named specifiers into an existing `import { a } from 'mod'` (plain, same type-ness) when only names are missing.
+    if (wantNamed && !wantDefault && !wantNs) {
+      const target = same.find((d) => d.importClause.namedBindings && ts.isNamedImports(d.importClause.namedBindings) && !d.importClause.name);
+      if (target) {
+        const nb = target.importClause.namedBindings;
+        const names = [...nb.elements.map((e) => e.getText(sf)), ...missingNamed.map(([, v]) => v)];
+        const text = `{ ${names.join(', ')} }`;
+        return { ...filesMap, [relFile]: src.slice(0, nb.getStart(sf)) + text + src.slice(nb.getEnd()) };
+      }
+    }
+    // Same local name already bound by a different module -> conflict, not a silent duplicate.
+    for (const d of imports) {
+      if (d.moduleSpecifier.text === mod) continue;
+      const c = d.importClause; if (!c) continue;
+      const locals = [c.name?.text, ...(c.namedBindings ? (ts.isNamedImports(c.namedBindings) ? c.namedBindings.elements.map((e) => e.name.text) : [c.namedBindings.name.text]) : [])].filter(Boolean);
+      const wl = [wantDefault, ...(wantNamed ? [...wantNamed].map((e) => e.name.text) : []), wantNs ? wantNs.slice(5) : null].filter(Boolean);
+      const clash = wl.find((n) => locals.includes(n));
+      if (clash) throw new Error(`@addimport conflict: "${clash}" is already imported from "${d.moduleSpecifier.text}" in ${relFile}.`);
+    }
+  }
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const line = importText.trim().replace(/;?\s*$/, ';');
+  if (imports.length) {
+    const last = imports[imports.length - 1];
+    const pos = last.getEnd();
+    return { ...filesMap, [relFile]: src.slice(0, pos) + eol + line + src.slice(pos) };
+  }
+  // No imports: insert after leading comments/directives (shebang, 'use strict', header comments) at first statement.
+  const first = sf.statements[0];
+  const at = first ? first.getStart(sf) : src.length;
+  return { ...filesMap, [relFile]: src.slice(0, at) + line + eol + (first ? '' : '') + src.slice(at) };
 }
 
 // Parses "@addparam FILE FUNC (param decl) [call:EXPR]" with a balanced-paren scan so types like
@@ -3269,7 +3375,7 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
     let line = lines[i].trim();
     if (!line || line.startsWith('//') || line.startsWith('#')) continue;
     // Trailing `// note` on literal-free op lines is a comment, not part of the op.
-    if (/^@(rename|dropparam|move|organize|reorderparam|replace)\s/.test(line)) line = line.replace(/\s+\/\/.*$/, '').trim();
+    if (/^@(rename|dropparam|move|organize|reorderparam|replace|patch|create)\s/.test(line)) line = line.replace(/\s+\/\/.*$/, '').trim();
 
     let m;
     if ((m = line.match(/^@rename\s+(\S+)\s+(\S+)\s*->\s*(\S+)$/))) {
@@ -3309,6 +3415,31 @@ export function applyTsOpsInMemory(filesMap, rawText, extraOpts = {}, session = 
       if (!inBlock || !closed || !body.length) throw new Error(`Malformed @replace block for ${sym}`);
       cur = opReplaceSymbol(cur, relFile, sym, body.join('\n'));
       executedOps.push({ op: 'replace', file: relFile, symbol: sym });
+    } else if ((m = line.match(/^@create\s+(\S+)$/)) || (m = line.match(/^@patch\s+(\S+)\s+(\S+)$/))) {
+      const isPatch = line.startsWith('@patch');
+      const opName = isPatch ? '@patch' : '@create';
+      const body = [];
+      let inBlock = false;
+      let closed = false;
+      while (++i < lines.length) {
+        if (!inBlock && lines[i].trim() === '<<<') { inBlock = true; continue; }
+        if (!inBlock && lines[i].trim() !== '') throw new Error(`Malformed ${opName} block for ${m[1]}: unexpected line before <<<: ${lines[i].trim().slice(0, 80)}`);
+        if (inBlock && lines[i].trim() === '>>>') { closed = true; break; }
+        if (inBlock) body.push(lines[i]);
+      }
+      if (!inBlock || !closed || !body.length) throw new Error(`Malformed ${opName} block for ${m[1]}`);
+      if (isPatch) {
+        const sep = body.findIndex((l) => l.trim() === '===');
+        if (sep < 0 || body.slice(sep + 1).some((l) => l.trim() === '===')) throw new Error(`@patch ${m[2]}: block must contain exactly one "===" line separating old text and new text`);
+        cur = opPatchSymbol(cur, m[1], m[2], body.slice(0, sep).join('\n'), body.slice(sep + 1).join('\n'));
+        executedOps.push({ op: 'patch', file: m[1], symbol: m[2] });
+      } else {
+        cur = opCreateFile(cur, m[1], body.join('\n'));
+        executedOps.push({ op: 'create', file: m[1] });
+      }
+    } else if ((m = line.match(/^@addimport\s+(\S+)\s+(import\s.+)$/))) {
+      cur = opAddImport(cur, m[1], m[2]);
+      executedOps.push({ op: 'addimport', file: m[1] });
     } else if ((m = line.match(/^@move\s+(\S+)\s*->\s*(\S+)$/))) {
       throw new Error(`File-level @move is not supported (it would need file deletion + import rewiring). Use the symbol form per export: "@move ${m[1]} <Symbol> -> ${m[2]}" (the destination file is created if missing). Only symbol moves are atomic and verified.`);
     } else {
