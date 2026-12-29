@@ -2,6 +2,16 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.13]
+
+### Fixed
+- **Module resolution**: relative imports inside `node_modules` (`export * from './inner'`) and bare packages now resolve in the virtual FS (the `/node_modules` directory probe was missing), removing the false TS7006 noise (e.g. Hono).
+- **`@organize`**: files with side-effect imports (`import './polyfill'`) are only pruned of unused imports, never re-sorted (ESM init order kept); `{ a, b }` spacing is preserved; backslash paths (`src\\core.ts`) are accepted.
+- **`verify --require-signature`** (single tx): uses the receipt saved by `op apply --sign --write-receipt` instead of the unsigned journal reconstruction (no more false UNSIGNED).
+- **`tsop op map` / `tsop_poly_map`**: Python section no longer prints `undefined`; Python tokens are counted in the totals.
+- **`@addimport`**: new imports go after `'use client'` / `'use strict'` directives.
+- **`@create`**: Windows backslash paths (`..\\x.ts`, `node_modules\\x.ts`) are rejected like `/` paths; backslashes are normalised.
+
 ## [0.5.12]
 
 ### Added

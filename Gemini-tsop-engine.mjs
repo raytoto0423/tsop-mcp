@@ -916,7 +916,7 @@ export class IncrementalTsSession {
               isExternalLibraryImport: false,
             };
           }
-          if (!mod.startsWith('.')) {
+          {
             const dirHas = (d) => {
               const norm = d.endsWith('/') && d.length > 1 ? d.slice(0, -1) : d;
               return self.dirSet.has(norm);
@@ -928,7 +928,7 @@ export class IncrementalTsSession {
               {
                 fileExists: (f) => self.vfs.has(f) || nmRead(f) !== undefined,
                 readFile: (f) => (self.vfs.has(f) ? self.vfs.get(f) : nmRead(f)),
-                directoryExists: (d) => dirHas(d) || nmDir(d),
+                directoryExists: (d) => dirHas(d) || nmDir(d) || (nmDirs.length > 0 && d.replace(/\/$/, '') === `${VIRTUAL_ROOT}/node_modules`),
                 getCurrentDirectory: () => VIRTUAL_ROOT,
               },
             ).resolvedModule;
@@ -3015,6 +3015,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
 }
 
 export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session = null) {
+  if (targetFile !== '*') targetFile = String(targetFile).replace(/\\/g, '/').replace(/^\.\//, '');
   const targets = targetFile === '*' ? Object.keys(filesMap).sort() : [targetFile];
   for (const t of targets) {
     if (!(t in filesMap)) throw new Error(`Unknown file for @organize: ${t}`);
@@ -3026,7 +3027,13 @@ export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session 
 
   for (const rel of targets) {
     const vp = toVPath(rel);
-    const changes = service.organizeImports({ type: 'file', fileName: vp }, {}, {}) || [];
+    // v0.5.13: a file with side-effect imports (`import './polyfill'`) depends on import ORDER (ESM init), so only
+    // remove unused imports there (mode RemoveUnused) instead of re-sorting; and keep `{ a, b }` spacing.
+    const hasSideEffect = /^\s*import\s*['"]/m.test(filesMap[rel]);
+    const fmt = { insertSpaceAfterCommaDelimiter: true, insertSpaceAfterOpeningAndBeforeClosingNonemptyBraces: true, semicolons: 'ignore' };
+    const changes = service.organizeImports(
+      hasSideEffect ? { type: 'file', fileName: vp, mode: ts.OrganizeImportsMode.RemoveUnused } : { type: 'file', fileName: vp },
+      fmt, {}) || [];
     for (const ch of changes) {
       const cRel = fromVPath(ch.fileName);
       if (!(cRel in filesMap)) continue;
@@ -3164,7 +3171,7 @@ export function opPatchSymbol(filesMap, relFile, symbolName, oldSnippet, newSnip
 
 function assertNewTsPath(filesMap, relFile, opName) {
   if (!relFile || /^([a-zA-Z]:|[\\/])/.test(relFile)) throw new Error(`${opName} path "${relFile}" must be project-relative.`);
-  const segs = relFile.split('/');
+  const segs = relFile.split(/[\\/]/);
   if (segs.some((seg) => { const l = seg.toLowerCase().replace(/[. ]+$/, ''); return seg === '..' || l === '.git' || l === '.tsop' || l === 'node_modules'; })) {
     throw new Error(`${opName} path "${relFile}" is inside a protected/internal directory (.git, .tsop, node_modules) or escapes the project.`);
   }
@@ -3178,6 +3185,7 @@ function assertNewTsPath(filesMap, relFile, opName) {
 
 // v0.5.12 @create: new TS file with the given content (fails if it exists).
 export function opCreateFile(filesMap, relFile, content) {
+  relFile = String(relFile).replace(/\\/g, '/');
   assertNewTsPath(filesMap, relFile, '@create');
   const body = content.replace(/\s+$/, '');
   return { ...filesMap, [relFile]: body + '\n' };
@@ -3248,9 +3256,16 @@ export function opAddImport(filesMap, relFile, importText) {
     return { ...filesMap, [relFile]: src.slice(0, pos) + eol + line + src.slice(pos) };
   }
   // No imports: insert after leading comments/directives (shebang, 'use strict', header comments) at first statement.
+  const isDirective = (st) => ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression);
+  let lastDir = null;
+  for (const st of sf.statements) { if (isDirective(st)) lastDir = st; else break; }
+  if (lastDir) {
+    const pos = lastDir.getEnd();
+    return { ...filesMap, [relFile]: src.slice(0, pos) + eol + line + src.slice(pos) };
+  }
   const first = sf.statements[0];
   const at = first ? first.getStart(sf) : src.length;
-  return { ...filesMap, [relFile]: src.slice(0, at) + line + eol + (first ? '' : '') + src.slice(at) };
+  return { ...filesMap, [relFile]: src.slice(0, at) + line + eol + src.slice(at) };
 }
 
 // Parses "@addparam FILE FUNC (param decl) [call:EXPR]" with a balanced-paren scan so types like
@@ -4557,6 +4572,18 @@ export function verifyReceipt(rootDir, opts = {}) {
     const gen = generateReceipt(absRoot, { txId });
     if (!gen.ok) return { ok: false, status: 'NO_TX', error: gen.error };
     receipt = gen.receipt;
+    // v0.5.13: a receipt already written for this tx (`apply --write-receipt [--sign]`) is the real one; the journal
+    // reconstruction is always unsigned, which made `verify --require-signature` fail with UNSIGNED on signed txs.
+    try {
+      const rdir = join(absRoot, '.tsop', 'receipts');
+      if (existsSync(rdir)) {
+        const saved = readdirSync(rdir).filter((f) => f.endsWith('.json')).map((f) => join(rdir, f))
+          .map((fp) => { try { return { fp, r: JSON.parse(readFileSync(fp, 'utf8')), t: statSync(fp).mtimeMs }; } catch { return null; } })
+          .filter((x) => x && x.r && x.r.txId === receipt.txId)
+          .sort((a, b) => (b.r.signature ? 1 : 0) - (a.r.signature ? 1 : 0) || b.t - a.t);
+        if (saved.length) receipt = saved[0].r;
+      }
+    } catch { /* fall back to the reconstructed receipt */ }
   }
 
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {

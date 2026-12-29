@@ -195,7 +195,11 @@ export function buildPythonSymbolMap(rootDir, opts = {}) {
   const proj = loadPythonProjectFromDisk(rootDir, opts);
   const res = runPyWorker({ command: 'map', files: proj.files });
   if (!res.ok) throw new Error(res.error || 'Py-Op map failed');
-  return { ...res, elapsedMs: Date.now() - t0 };
+  // v0.5.13: normalise to the same fields Rs-Op/TS-Op return (mapText, *TokensEst) so poly_map never prints "undefined".
+  const mapText = res.mapText ?? res.symbolMap ?? '';
+  const fullTokensEst = res.fullTokensEst ?? Math.ceil((res.totalSourceChars || 0) / 4);
+  const mapTokensEst = res.mapTokensEst ?? Math.ceil(mapText.length / 4);
+  return { ...res, mapText, symbolMap: res.symbolMap ?? mapText, fullTokensEst, mapTokensEst, elapsedMs: Date.now() - t0 };
 }
 
 export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
