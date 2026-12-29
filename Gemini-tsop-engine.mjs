@@ -3061,7 +3061,7 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
 }
 
 export function opOrganizeImports(filesMap, targetFile, extraOpts = {}, session = null) {
-  if (targetFile !== '*') targetFile = String(targetFile).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (targetFile !== '*') targetFile = normRelPath(targetFile);
   const targets = targetFile === '*' ? Object.keys(filesMap).sort() : [targetFile];
   for (const t of targets) {
     if (!(t in filesMap)) throw new Error(`Unknown file for @organize: ${t}`);
@@ -3232,7 +3232,7 @@ function assertNewTsPath(filesMap, relFile, opName) {
 
 // v0.5.12 @create: new TS file with the given content (fails if it exists).
 export function opCreateFile(filesMap, relFile, content) {
-  relFile = String(relFile).replace(/\\/g, '/');
+  relFile = normRelPath(relFile);
   assertNewTsPath(filesMap, relFile, '@create');
   const body = content.replace(/\s+$/, '');
   return { ...filesMap, [relFile]: body + '\n' };

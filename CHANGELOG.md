@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.17]
+
+### Fixed
+- `@organize` and `@create` now run paths through `normRelPath`, so duplicate separators (`src\\\\consumer.ts`, `src//new.ts`) no longer fail with `Unknown file` / `Could not find source file` (the last 2 of 10 ops missed by 0.5.15). Regression: `Claude-v0516-ts-test.mjs`.
+
 ## [0.5.16]
 
 ### Performance
