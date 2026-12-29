@@ -41,4 +41,9 @@ t('shadowed Korean name stays a safe reject or exact rename (never silent corrup
   const r = run('@rename a.py 값 -> total');
   if (r.ok) assert.equal(rd('a.py').toString('utf8'), 'def total(x):\n    return x\ndef f(값):\n    return 값\nprint("한글", total(1))\n');
 });
+t('nested f-string format spec: full rename or safe reject, never a half-renamed file', { 'a.py': 'def old(): return 1\nx = f"한😀{old():{old()}}"\n' }, (d, run, rd) => {
+  const before = rd('a.py'); const r = run('@rename a.py old -> fresh');
+  if (r.ok) assert.equal(rd('a.py').toString('utf8'), 'def fresh(): return 1\nx = f"한😀{fresh():{fresh()}}"\n');
+  else assert.ok(rd('a.py').equals(before));
+});
 console.log(`v066 py: ${pass} pass, ${fail} fail`); process.exit(fail ? 1 : 0);

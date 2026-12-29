@@ -42,15 +42,23 @@ def compute_line_offsets(src):
 
 def ast_byte_col_to_char_col(lines, lineno, byte_col):
     if lineno < 1 or lineno > len(lines):
-        return byte_col
+        raise ValueError("AST line {} out of range (1..{})".format(lineno, len(lines)))
     line = lines[lineno - 1]
     if byte_col is None:
         return len(line)
+    if byte_col < 0:
+        raise ValueError("AST column {} is negative on line {}".format(byte_col, lineno))
     if line.isascii():
-        return max(0, min(byte_col, len(line)))
+        if byte_col > len(line):
+            raise ValueError("AST column {} beyond line {} length {}".format(byte_col, lineno, len(line)))
+        return byte_col
     line_bytes = line.encode("utf-8")
-    clamped = max(0, min(byte_col, len(line_bytes)))
-    return len(line_bytes[:clamped].decode("utf-8"))
+    if byte_col > len(line_bytes):
+        raise ValueError("AST column {} beyond line {} length {}".format(byte_col, lineno, len(line_bytes)))
+    try:
+        return len(line_bytes[:byte_col].decode("utf-8"))
+    except UnicodeDecodeError:
+        raise ValueError("AST column {} on line {} falls inside a multi-byte character".format(byte_col, lineno))
 
 
 def ast_pos_to_char_pos(lines, lineno, byte_col):
@@ -61,6 +69,22 @@ def pos_to_offset(offsets, lineno, col, lines=None, is_byte_col=False):
     if is_byte_col and lines is not None:
         col = ast_byte_col_to_char_col(lines, lineno, col)
     return offsets[lineno - 1] + col
+
+
+def reject_ambiguous_name_positions(rel, tree, symbol):
+    """Distinct Name nodes reporting the same span (CPython <3.12 nested f-string format specs) cannot be
+    edited reliably: one occurrence would be silently left behind. Refuse instead of half-renaming."""
+    seen = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id == symbol:
+            key = (n.lineno, n.col_offset, getattr(n, "end_lineno", None), getattr(n, "end_col_offset", None))
+            if key in seen and seen[key] is not n:
+                raise ValueError("Cannot safely rename '{}' in {}: nested f-string format spec gives ambiguous positions (line {}).".format(symbol, rel, n.lineno))
+            seen[key] = n
+
+
+def count_name_nodes(src, symbol, rel="<file>"):
+    return sum(1 for n in ast.walk(ast.parse(src, filename=rel)) if isinstance(n, ast.Name) and n.id == symbol)
 
 
 def tokenize_source(src):
@@ -87,6 +111,8 @@ def apply_edits(src, edits):
             raise ValueError(
                 "Edit span guard mismatch at ({}, {}): expected {!r}, found {!r}".format(s, e, expected, src[s:e])
             )
+        if (s, e) in unique and unique[(s, e)] != rep:
+            raise ValueError("Conflicting edits for span ({}, {})".format(s, e))
         unique[(s, e)] = rep
     ordered_asc = sorted(unique.items(), key=lambda kv: (kv[0][0], kv[0][1]))
     prev_end = -1
@@ -1036,6 +1062,7 @@ def op_rename(files, target_file, symbol, new_name):
         if _refs_target and declared_global_or_nonlocal(tree, symbol):
             raise ValueError("Cannot safely rename '{}': it is declared global/nonlocal in {} (string-named binding).".format(symbol, rel))
         shadow_ids = shadowed_name_ids(tree, symbol)
+        reject_ambiguous_name_positions(rel, tree, symbol)
         if rel != target_file:
             reject_nested_target_imports(rel, tree, build_parent_map(tree), target_mod, target_stem, symbol, "rename '{}'".format(symbol))
         tokens = tokenize_source(src)
@@ -1110,7 +1137,12 @@ def op_rename(files, target_file, symbol, new_name):
                                 edits.append((es, ee, lit[0] + new_name + lit[0], lit))
 
         if edits:
-            next_files[rel] = apply_edits(src, edits)
+            out_src = apply_edits(src, edits)
+            if rel == target_file or imported_directly:
+                left = count_name_nodes(out_src, symbol, rel)
+                if left != len(shadow_ids):
+                    raise ValueError("Cannot safely rename '{}' in {}: {} reference(s) would remain unrenamed (position mismatch).".format(symbol, rel, left - len(shadow_ids)))
+            next_files[rel] = out_src
     return next_files
 
 

@@ -34,6 +34,12 @@ All notable changes to `tsop-mcp` are documented in this file.
 - **Audit/daemon**: `auditGitPr` fails on unreadable receipts, supports non-ASCII paths and monorepo sub-directories; daemon decodes split UTF-8, echoes request ids on errors and retries transient connect errors.
 - Added `Claude-v058-bugfix-test.mjs` (26 checks).
 
+## [0.5.7] - 2026-12-29
+
+### Fixed
+- Py: rename refuses nested f-string format specs (CPython <3.12 reports identical spans for distinct names, which left one reference un-renamed while passing syntax checks). Post-edit reference count is verified.
+- Py: AST position conversion is strict (out-of-range line/column or mid-character byte offset raises instead of being clamped); conflicting edits for one span are rejected.
+
 ## [0.5.6] - 2026-12-29
 
 ### Fixed
