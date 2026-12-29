@@ -2,6 +2,12 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.15]
+
+### Fixed
+- Paths with duplicate separators (`src\\\\core.ts` -> `src//core.ts`) are collapsed by `normRelPath`, no more `Unknown file`.
+- `BLOCKED` plans (policy / strictCheck rollback) now report `baselineErrors`, `baselineExternalNoise` and real `linesAdded`/`linesRemoved` instead of `null`/`0`.
+
 ## [0.5.14]
 
 ### Fixed

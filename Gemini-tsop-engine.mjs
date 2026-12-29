@@ -1365,7 +1365,7 @@ export function extractSymbolSource(filesMap, relFile, symbolName) {
 }
 
 // v0.5.14: single shared normalizer for project-relative paths (Windows backslashes, leading ./).
-export function normRelPath(p) { return typeof p === 'string' ? p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '') : p; }
+export function normRelPath(p) { return typeof p === 'string' ? p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/^(?:\.\/)+/, '') : p; }
 
 export function inspectSymbol(filesMap, relFile, symbolName, extraOpts = {}, session = null) {
   relFile = normRelPath(relFile);
@@ -4047,6 +4047,10 @@ export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
       timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
       executedOps,
       changedFiles: diffInfo.changedFiles,
+      linesAdded: diffInfo.linesAdded,
+      linesRemoved: diffInfo.linesRemoved,
+      baselineErrors: delta.beforeCount,
+      baselineExternalNoise: delta.beforeExternalNoise,
       policyViolations: policyEval.violations,
       newTypeErrors: delta.newErrors.map((e) => e.formatted),
       diff: diffInfo.diff,
@@ -4067,6 +4071,10 @@ export function executeTransactionOnDisk(rootDir, opsText, opts = {}) {
       timings: { loadMs: tLoad - t0, applyMs: tApply - tLoad, typecheckMs: tCheck - tApply },
       executedOps,
       changedFiles: diffInfo.changedFiles,
+      linesAdded: diffInfo.linesAdded,
+      linesRemoved: diffInfo.linesRemoved,
+      baselineErrors: delta.beforeCount,
+      baselineExternalNoise: delta.beforeExternalNoise,
       policyViolations: [],
       newTypeErrors: delta.newErrors.map((e) => e.formatted),
       diff: diffInfo.diff,
