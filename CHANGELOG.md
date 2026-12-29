@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.18]
+
+### Fixed
+- **Silent semantic change when renaming a re-exported symbol.** Renaming `price` -> `cost` where a barrel does `export * from './a'` and also an explicit `export { cost } from './b'` used to apply with no warning (explicit exports win over `export *`, so consumers silently received `b`'s `cost`; `[1,9]` became `[9,9]`, tsc still passed). `@rename` now rejects it up front, naming the module. Works through multi-level barrels. Regression: `Claude-v0518-reexport-test.mjs`.
+
 ## [0.5.17]
 
 ### Fixed

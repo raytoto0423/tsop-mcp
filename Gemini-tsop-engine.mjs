@@ -1738,6 +1738,26 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
       throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${newName} is already declared in scope at ${rel}. Choose a different name.`);
     }
   }
+  // v0.5.18 re-export collision guard: if any module exposes the renamed symbol under its old name (directly, via
+  // `export *`, or `export { x } from`) AND already exports `newName` from a different symbol, the rename would
+  // silently change which binding wins (explicit export beats `export *`) without any type error.
+  if (oldSym && newName !== idNode.text) {
+    const resolve = (s) => ((s.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(s) : s);
+    const target = resolve(oldSym);
+    for (const psf of program.getSourceFiles()) {
+      if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
+      const modSym = checker.getSymbolAtLocation(psf);
+      if (!modSym) continue;
+      let exps;
+      try { exps = checker.getExportsOfModule(modSym); } catch { continue; }
+      const viaOld = exps.find((e) => e.getName() === idNode.text && resolve(e) === target);
+      if (!viaOld) continue;
+      const clash = exps.find((e) => e.getName() === newName && resolve(e) !== target);
+      if (clash) {
+        throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: ${fromVPath(psf.fileName)} re-exports ${idNode.text} and also exports a different "${newName}"; the rename would silently change which binding consumers of that module receive. Choose a different name.`);
+      }
+    }
+  }
   // Implicit-protocol guard: renaming a member to a name JS runtimes call implicitly changes behavior silently.
   {
     const IMPLICIT = new Set(['toString', 'valueOf', 'toLocaleString', 'toJSON', 'then', 'constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', '__proto__', 'catch', 'finally', 'next', 'return', 'throw']);
