@@ -892,7 +892,13 @@ function inPatternContext(ctoks, i) {
   let j = i - 1;
   while (j >= 0 && (PAT.has(ctoks[j].text) || ctoks[j].type === 'ident' || ctoks[j].text === 'mut' || ctoks[j].text === 'ref')) j--;
   const back = ctoks[j]?.text;
-  if (back === 'let' || back === 'for') return true;
+  if (back === 'let') return true;
+  if (back === 'for') {
+    // `impl Trait for Type {` / `impl<T> Trait for Type<T>`: this `for` is not a loop, so Type is not a pattern binding.
+    let q = j - 1;
+    while (q >= 0 && !['{', '}', ';'].includes(ctoks[q].text) && ctoks[q].text !== 'impl') q--;
+    if (!(q >= 0 && ctoks[q].text === 'impl')) return true;
+  }
   if (back === '|' && closureParamBinding(ctoks, i)) return true;
   let k = i + 1;
   while (k < ctoks.length && (PAT.has(ctoks[k].text) || ctoks[k].type === 'ident' || ctoks[k].text === 'mut' || ctoks[k].text === 'ref')) k++;
@@ -1061,6 +1067,87 @@ function codeToks(content) {
   return codeTokensOnly(tokenizeRust(content)).map((t) => (t.type === 'ident' && t.text.startsWith('r#') ? { ...t, text: t.text.slice(2) } : t));
 }
 
+
+// Module path segments of a file (the crate root lib.rs/main.rs is the empty path).
+function modSegsOf(rel) {
+  const n = rel.replace(/\\/g, '/');
+  if (n === CRATE_DIR + 'lib.rs' || n === CRATE_DIR + 'main.rs') return [];
+  return fileToModulePath(n).split('::').filter(Boolean);
+}
+
+// Resolve a use/expression path (crate::/self::/super::/bare) written in file `rel` to absolute module segments.
+function resolveRsPath(path, rel) {
+  const cur = modSegsOf(rel);
+  const out = [];
+  let i = 0;
+  if (path[0] === 'crate') { i = 1; }
+  else if (path[0] === 'self') { out.push(...cur); i = 1; }
+  else if (path[0] === 'super') { out.push(...cur.slice(0, -1)); i = 1; while (path[i] === 'super') { out.pop(); i++; } }
+  else out.push(...cur);
+  return [...out, ...path.slice(i)];
+}
+
+// Flatten a `use` statement (tokens i..e) into leaves: { path, idx, aliased, glob } where idx is the token of the last segment.
+function useLeavesOf(ctoks, i, e) {
+  const leaves = [];
+  const tree = (p, prefix) => {
+    const path = [...prefix];
+    while (p < e) {
+      const t = ctoks[p];
+      if (t.text === '::') { p++; continue; }
+      if (t.text === '{') {
+        p++;
+        while (p < e && ctoks[p].text !== '}') { p = tree(p, path); if (ctoks[p]?.text === ',') p++; }
+        return p + 1;
+      }
+      if (t.text === '*') { leaves.push({ path: [...path], idx: p, aliased: false, glob: true }); return p + 1; }
+      if (t.type === 'ident' || t.text === 'crate' || t.text === 'self' || t.text === 'super') {
+        if (ctoks[p + 1]?.text === '::') { path.push(t.text); p += 2; continue; }
+        const full = t.text === 'self' ? [...path] : [...path, t.text];
+        const aliased = ctoks[p + 1]?.text === 'as';
+        leaves.push({ path: full, idx: p, aliased, glob: false, selfLeaf: t.text === 'self' });
+        return aliased ? p + 3 : p + 1;
+      }
+      p++;
+    }
+    return p;
+  };
+  tree(i + 1, []);
+  return leaves;
+}
+
+// Does the `::`-path ending at ctoks[i] (e.g. `super::name`, `crate::m::name`) resolve to module `targetSegs` + name?
+function exprPathResolvesTo(ctoks, i, rel, targetMods) {
+  const path = [ctoks[i].text];
+  let k = i;
+  while (ctoks[k - 1]?.text === '::' && ctoks[k - 2] && (ctoks[k - 2].type === 'ident' || ['crate', 'self', 'super'].includes(ctoks[k - 2].text))) { path.unshift(ctoks[k - 2].text); k -= 2; }
+  if (path.length < 2 || ctoks[k - 1]?.text === '::') return false;
+  const abs = resolveRsPath(path, rel);
+  return targetMods.some((m) => abs.length === m.length + 1 && m.every((x, j) => x === abs[j]));
+}
+
+
+// Is ctoks[i] the name of a variant declared directly in an `enum X { ... }` body?
+function enumVariantDecl(ctoks, i) {
+  const pv = ctoks[i - 1]?.text;
+  if (pv !== '{' && pv !== ',' && pv !== ']') return false;
+  let depth = 0;
+  for (let k = i - 1; k >= 0; k--) {
+    const tx = ctoks[k].text;
+    if (tx === '}' || tx === ')' ) depth++;
+    else if (tx === '(') { if (depth === 0) return false; depth--; }
+    else if (tx === '{') {
+      if (depth === 0) {
+        let q = k - 1;
+        while (q >= 0 && !['{', '}', ';'].includes(ctoks[q].text) && ctoks[q].text !== 'enum') q--;
+        return q >= 0 && ctoks[q].text === 'enum';
+      }
+      depth--;
+    }
+  }
+  return false;
+}
+
 function applyRsRename(files, op) {
   setCrateDir(files);
   const src = files[op.file];
@@ -1080,6 +1167,37 @@ function applyRsRename(files, op) {
 
   const nextFiles = { ...files };
   const targetShort = sym.shortName.replace(/^r#/, '');
+
+  // Modules through which the item is re-exported (`pub use self::limit::Limit;` in buf/mod.rs): importers may reach it as `crate::buf::Limit`.
+  const targetMods = [modSegsOf(op.file)];
+  if (!sym.ownerType) {
+    const sameSegs = (a, b) => a.length === b.length && a.every((x, j) => x === b[j]);
+    for (let round = 0; round < 4; round++) {
+      let grew = false;
+      for (const [rel2, content2] of Object.entries(files)) {
+        if (rel2 === op.file) continue;
+        const ct2 = codeToks(content2);
+        for (let i = 0; i < ct2.length; i++) {
+          if (ct2[i].text !== 'use') continue;
+          const isPub = ct2[i - 1]?.text === 'pub' || (ct2[i - 1]?.text === ')' && [2, 3, 4, 5].some((d) => ct2[i - d]?.text === 'pub'));
+          let e = i;
+          while (e < ct2.length && ct2[e].text !== ';') e++;
+          if (!isPub) { i = e; continue; }
+          for (const lf of useLeavesOf(ct2, i, e)) {
+            if (lf.glob || lf.aliased || lf.selfLeaf || ct2[lf.idx].text !== targetShort) continue;
+            const abs = resolveRsPath(lf.path, rel2);
+            if (abs.length >= 1 && targetMods.some((m) => sameSegs(abs.slice(0, -1), m))) {
+              const me = modSegsOf(rel2);
+              if (!targetMods.some((m) => sameSegs(m, me))) { targetMods.push(me); grew = true; }
+            }
+          }
+          i = e;
+        }
+      }
+      if (!grew) break;
+    }
+  }
+  const hitsTargetMod = (abs, extra) => targetMods.some((m) => abs.length === m.length + extra && m.every((x, j) => x === abs[j]));
 
   for (const [rel, content] of Object.entries(nextFiles)) {
     const ctoks = codeToks(content);
@@ -1152,6 +1270,7 @@ function applyRsRename(files, op) {
       const isDefFile = rel === op.file;
       let imported = false;
       const handled = new Set();
+      const modAliases = new Set(); // local names bound to the target module (`use crate::nfa::noncontiguous;`)
       const inlineMods = isDefFile ? inlineModRangesOf(ctoks) : [];
       const implTraitRanges = implRangesOf(ctoks);
       for (let k = 0; k < ctoks.length; k++) {
@@ -1188,8 +1307,39 @@ function applyRsRename(files, op) {
               }
             }
           }
+          // Nested use-groups (`use crate::a::{b::Name}`), `super::Name`, `self::Name`, root `crate::Name`: resolve the full leaf path.
+          for (const lf of useLeavesOf(ctoks, i, e)) {
+            const abs = resolveRsPath(lf.path, rel);
+            if (!lf.glob && hitsTargetMod(abs, 0) && abs.length > 0) modAliases.add(lf.aliased ? ctoks[lf.idx + 2]?.text : abs[abs.length - 1]);
+            const hit = (lf.glob && hitsTargetMod(abs, 0)) ||
+              (!lf.glob && !lf.selfLeaf && hitsTargetMod(abs, 1) && ctoks[lf.idx].text === targetShort);
+            if (!hit) continue;
+            anchored = true;
+            if (lf.glob) { imported = true; continue; }
+            if (!edits.some((x) => x.start === ctoks[lf.idx].start)) edits.push({ start: ctoks[lf.idx].start, end: ctoks[lf.idx].end, text: op.newName });
+            if (!lf.aliased) imported = true;
+          }
           if (!anchored) continue;
           for (let k = i; k < e; k++) handled.add(k);
+        }
+      }
+      const importedInMods = [];
+      if (isDefFile && inlineMods.length) {
+        // `mod tests { use super::{Name, ..}; }` inside the defining file: `super` is the defining module.
+        for (let i = 0; i < ctoks.length; i++) {
+          if (ctoks[i].text !== 'use') continue;
+          let e = i;
+          while (e < ctoks.length && ctoks[e].text !== ';') e++;
+          const mm = inlineMods.filter((m) => m.start <= ctoks[i].start && ctoks[i].start < m.end);
+          if (mm.length === 1) {
+            for (const lf of useLeavesOf(ctoks, i, e)) {
+              if (lf.glob || lf.selfLeaf || lf.path.length !== 2 || lf.path[0] !== 'super' || ctoks[lf.idx].text !== targetShort) continue;
+              edits.push({ start: ctoks[lf.idx].start, end: ctoks[lf.idx].end, text: op.newName });
+              handled.add(lf.idx);
+              if (!lf.aliased) { imported = true; if (!importedInMods.includes(mm[0])) importedInMods.push(mm[0]); }
+            }
+          }
+          i = e;
         }
       }
       for (let i = 0; i < ctoks.length; i++) {
@@ -1198,12 +1348,17 @@ function applyRsRename(files, op) {
         const prev = ctoks[i - 1];
         if (prev?.text === '.') continue; // struct fields / methods with the same name
         const modsAround = inlineMods.filter((m) => m.start <= tok.start && tok.start < m.end);
-        if (prev?.text === 'fn' && tok.start !== sym.nameToken?.start && (modsAround.length || implTraitRanges.some((r2) => r2.start <= tok.start && tok.start < r2.end))) continue; // method / inner-module fn with the same name
+        if ((prev?.text === 'fn' || prev?.text === 'type' || prev?.text === 'const') && tok.start !== sym.nameToken?.start && (modsAround.length || implTraitRanges.some((r2) => r2.start <= tok.start && tok.start < r2.end))) continue; // method / inner-module fn with the same name
         if (modsAround.length && !(prev?.text === '::' && ctoks[i - 2]?.text === 'super' && modsAround.length === 1)) {
-          if (prev?.text !== '::') continue; // bare name inside an inline module resolves in that module, not to the target
+          if (prev?.text !== '::' && !(modsAround.length === 1 && importedInMods.includes(modsAround[0]))) continue; // bare name inside an inline module resolves in that module, not to the target (unless it imported it via `use super::`)
         }
         if (ctoks[i + 1]?.text === '!' || (prev?.text === '!' && ctoks[i - 2]?.text === 'macro_rules')) continue; // macro namespace
+        if (enumVariantDecl(ctoks, i)) continue; // `enum E { Name, .. }`: a variant is not the renamed item
         if (prev?.text === '::') {
+          if (!isDefFile && ((ctoks[i - 3]?.text !== '::' && modAliases.has(ctoks[i - 2]?.text)) || exprPathResolvesTo(ctoks, i, rel, targetMods))) {
+            edits.push({ start: tok.start, end: tok.end, text: op.newName });
+            continue;
+          }
           if (isDefFile ? ((ctoks[i - 2]?.text === 'super' && modsAround.length === 1) || (!modsAround.length && ctoks[i - 2]?.text === 'self') || (!modsAround.length && ctoks[i - 2]?.text === 'crate') || ctoks[i - 2]?.text === 'crate' || (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) : (ctoks[i - 2]?.text === modStem && modRefMatches(ctoks, i - 2, modPath, rel))) {
             edits.push({ start: tok.start, end: tok.end, text: op.newName });
           }

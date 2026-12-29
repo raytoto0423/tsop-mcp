@@ -13,8 +13,22 @@ import sys
 import tokenize
 
 
+_PY_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
+
+
+def split_py_lines(src, keepends=True):
+    """Split lines the way Python's tokenizer/ast do (only \\n, \\r\\n and \\r end a line).
+
+    str.splitlines() also breaks on \\f \\v \\x1c-\\x1e \\x85 \\u2028 \\u2029, so line numbers drift away from
+    ast/tokenize positions and every edit after such a character lands on the wrong text."""
+    out = _PY_LINE_RE.findall(src)
+    if not keepends:
+        out = [l.rstrip("\r\n") for l in out]
+    return out
+
+
 def build_line_index(src):
-    lines = src.splitlines(True)
+    lines = split_py_lines(src)
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
@@ -1538,7 +1552,7 @@ def insert_import_after_header(src, line):
     except SyntaxError:
         return line + "\n" + src
     last = 0
-    _ls = src.splitlines(True)
+    _ls = split_py_lines(src)
     for _i in range(min(2, len(_ls))):
         if (_i == 0 and _ls[_i].startswith("#!")) or re.match(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+", _ls[_i]):
             last = _i + 1
@@ -1552,7 +1566,7 @@ def insert_import_after_header(src, line):
             last = st.end_lineno
             continue
         break
-    ls = src.splitlines(True)
+    ls = split_py_lines(src)
     head = "".join(ls[:last])
     rest = "".join(ls[last:])
     if head and not head.endswith("\n"):
@@ -1609,7 +1623,7 @@ def op_move(files, from_file, symbol, to_file):
         start_line = min(start_line, min(d.lineno for d in target_node.decorator_list))
     end_line = getattr(target_node, "end_lineno", target_node.lineno)
 
-    lines_from = src_from.splitlines(True)
+    lines_from = split_py_lines(src_from)
     extracted = "".join(lines_from[start_line - 1 : end_line])
     if not extracted.endswith("\n"):
         extracted += "\n"
@@ -1689,7 +1703,7 @@ def op_move(files, from_file, symbol, to_file):
         sep = ""
     new_to = existing_to + sep + extracted
     for fl in future_lines:
-        if fl not in new_to.splitlines():
+        if fl not in split_py_lines(new_to, False):
             new_to = insert_import_after_header(new_to, fl)
     next_files[to_file] = new_to
 
@@ -1698,7 +1712,7 @@ def op_move(files, from_file, symbol, to_file):
         if rel == to_file:
             continue
         tree = ast.parse(src, filename=rel)
-        lines = src.splitlines(True)
+        lines = split_py_lines(src)
         changed = False
         # Process bottom-up to preserve line numbers
         # Module-attribute access (`import old_mod; old_mod.symbol`) cannot be rewritten safely: refuse instead of breaking it.

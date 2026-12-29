@@ -79,6 +79,7 @@ export function loadPythonProjectFromDisk(rootDir, opts = {}) {
 
   const files = {};
   const lineEndings = {};
+  const boms = {};
 
   function walk(dir) {
     for (const dirent of readdirSync(dir, { withFileTypes: true })) {
@@ -88,14 +89,16 @@ export function loadPythonProjectFromDisk(rootDir, opts = {}) {
         walk(full);
       } else if (dirent.isFile() && extname(dirent.name) === '.py') {
         const rel = relative(scanRoot, full).replace(/\\/g, '/');
-        const raw = readFileSync(full, 'utf8');
+        let raw = readFileSync(full, 'utf8');
+        // UTF-8 BOM (Windows editors, Korean Notepad): ast.parse rejects U+FEFF, so strip it and restore on write.
+        if (raw.charCodeAt(0) === 0xfeff) { raw = raw.slice(1); boms[rel] = true; }
         lineEndings[rel] = raw.includes('\r\n') ? '\r\n' : '\n';
         files[rel] = raw.replace(/\r\n/g, '\n');
       }
     }
   }
   walk(scanRoot);
-  return { absRoot, scanRoot, files, lineEndings };
+  return { absRoot, scanRoot, files, lineEndings, boms };
 }
 
 // Parses `@addparam <file> <symbol> (<decl with nested parens>) [call:<expr>]` with balanced parentheses/quotes.
@@ -309,7 +312,8 @@ export function executePythonTransactionOnDisk(rootDir, opsText, opts = {}) {
         const isNew = !(rel in proj.files);
         mkdirSync(dirname(target), { recursive: true });
         const eol = proj.lineEndings[rel] || '\n';
-        const outText = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
+        const outText0 = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
+        const outText = proj.boms && proj.boms[rel] ? '\ufeff' + outText0 : outText0;
         writeFileSync(target, outText, 'utf8');
         writtenFiles.push(rel);
         if (isNew) createdFiles.push(rel);

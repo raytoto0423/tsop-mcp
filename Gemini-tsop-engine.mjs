@@ -3559,6 +3559,7 @@ export function undoTransactionOnDisk(rootDir, opts = {}) {
     }
   }
 
+  const undoBoms = {};
   for (const rel of target.changedFiles) {
     const full = join(scanRoot, rel);
     const expectedHash = target.afterHashes?.[rel];
@@ -3566,7 +3567,9 @@ export function undoTransactionOnDisk(rootDir, opts = {}) {
       conflicts.push({ file: rel, reason: 'File was deleted after transaction' });
       continue;
     }
-    const curNorm = readFileSync(full, 'utf8').replace(/\r\n/g, '\n');
+    let curRaw = readFileSync(full, 'utf8');
+    if (curRaw.charCodeAt(0) === 0xfeff) { curRaw = curRaw.slice(1); undoBoms[rel] = true; } // BOM files (Python adapter strips it)
+    const curNorm = curRaw.replace(/\r\n/g, '\n');
     if (expectedHash && sha256(curNorm) !== expectedHash) {
       conflicts.push({ file: rel, reason: 'File was modified externally after transaction' });
     }
@@ -3594,7 +3597,8 @@ export function undoTransactionOnDisk(rootDir, opts = {}) {
     } else {
       mkdirSync(dirname(full), { recursive: true });
       const eol = target.lineEndings?.[rel] || '\n';
-      const outText = eol === '\r\n' ? snap.replace(/\n/g, '\r\n') : snap;
+      const outText0 = eol === '\r\n' ? snap.replace(/\n/g, '\r\n') : snap;
+      const outText = undoBoms[rel] && outText0.charCodeAt(0) !== 0xfeff ? '\ufeff' + outText0 : outText0;
       writeFileSync(full, outText, 'utf8');
       restoredFiles.push(rel);
     }

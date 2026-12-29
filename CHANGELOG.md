@@ -34,6 +34,12 @@ All notable changes to `tsop-mcp` are documented in this file.
 - **Audit/daemon**: `auditGitPr` fails on unreadable receipts, supports non-ASCII paths and monorepo sub-directories; daemon decodes split UTF-8, echoes request ids on errors and retries transient connect errors.
 - Added `Claude-v058-bugfix-test.mjs` (26 checks).
 
+## [0.5.6] - 2026-12-29
+
+### Fixed
+- **Py-Op**: lines are now split exactly like Python's tokenizer (`\n`, `\r\n`, `\r` only). `str.splitlines()` also broke on FF/VT/FS/GS/RS/NEL/U+2028/U+2029, which shifted every later AST position and could rename a comment/string instead of the real call (silent corruption that still parsed). UTF-8 BOM files no longer fail `ast.parse`; the BOM is stripped for analysis and restored on write and on `tsop_undo`. Regression tests in `Claude-v066-py-test.mjs` (16 cases).
+- **Rs-Op**: `impl Trait for Type` no longer treats `Type` as a `for`-loop pattern binding; nested `use` / `super::` / `crate::` / `pub use` re-export paths are resolved, cutting false rollbacks.
+
 ## [0.5.5] - 2026-12-29
 
 ### Fixed
