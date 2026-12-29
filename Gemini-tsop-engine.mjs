@@ -416,7 +416,15 @@ function buildCompilerOptionsFromDisk(absRoot, scanRoot, files, pkgJsonPaths) {
     compilerOptions = { ...compilerOptions, pathsBasePath: virtRoot };
   }
 
-  return { compilerOptions, configSig: `${tsconfigSig}|${pkgSigs.sort().join(';')}` };
+  // Real node_modules (for @types/* and package typings) is overlaid read-only onto the virtual FS so that
+  // Buffer/http/etc. resolve exactly as plain `tsc` would; only files under the scan are ever written.
+  const nmDirs = [];
+  for (const base of [cfgDir, scanRoot, absRoot]) {
+    const nm = join(base, 'node_modules');
+    if (!nmDirs.includes(nm) && existsSync(nm)) nmDirs.push(nm);
+  }
+  if (nmDirs.length) compilerOptions = { ...compilerOptions, tsopNodeModules: nmDirs };
+  return { compilerOptions, configSig: `${tsconfigSig}|${pkgSigs.sort().join(';')}${nmDirs.length ? '|nm' : ''}` };
 }
 
 function attachDiskWatcher(entry) {
@@ -861,11 +869,28 @@ export class IncrementalTsSession {
     this._recomputeFingerprint();
 
     const self = this;
+    const nmDirs = Array.isArray(this.compilerOptions.tsopNodeModules) ? this.compilerOptions.tsopNodeModules : [];
+    delete this.compilerOptions.tsopNodeModules;
+    const NM_PREFIX = `${VIRTUAL_ROOT}/node_modules/`;
+    const nmMap = (vp) => {
+      if (!nmDirs.length || typeof vp !== 'string') return undefined;
+      let rest;
+      if (vp.startsWith(NM_PREFIX)) rest = vp.slice(NM_PREFIX.length);
+      else { const i = vp.indexOf('/node_modules/'); if (i < 0 || !vp.startsWith(VIRTUAL_ROOT + '/')) return undefined; rest = vp.slice(i + '/node_modules/'.length); }
+      for (const d of nmDirs) { const full = join(d, rest); if (existsSync(full)) return full; }
+      return undefined;
+    };
+    const nmRead = (vp) => { const full = nmMap(vp); if (!full) return undefined; try { if (statSync(full).isFile()) return readLib(full); } catch { /* ignore */ } return undefined; };
+    const nmDir = (vp) => { const full = nmMap(vp); if (!full) return false; try { return statSync(full).isDirectory(); } catch { return false; } };
     const host = {
+      directoryExists: (d) => { const n = d.endsWith('/') && d.length > 1 ? d.slice(0, -1) : d; return self.dirSet.has(n) || nmDir(n) || (nmDirs.length && n === `${VIRTUAL_ROOT}/node_modules`) || (!n.startsWith(VIRTUAL_ROOT) && true); },
+      getDirectories: (d) => { const full = nmMap(d.replace(/\/$/, '')) || (d.replace(/\/$/, '') === `${VIRTUAL_ROOT}/node_modules` ? nmDirs[0] : undefined); if (!full) return []; try { return readdirSync(full, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; } },
       getScriptFileNames: () => Array.from(self.vfs.keys()),
       getScriptVersion: (fileName) => String(self.versions.get(fileName) || '0'),
       getScriptSnapshot: (fileName) => {
         if (self.vfs.has(fileName)) return ts.ScriptSnapshot.fromString(self.vfs.get(fileName));
+        const nmText = nmRead(fileName);
+        if (nmText !== undefined) return ts.ScriptSnapshot.fromString(nmText);
         const libText = readLib(fileName);
         if (libText !== undefined) return ts.ScriptSnapshot.fromString(libText);
         const base = fileName.split(/[\\/]/).pop();
@@ -876,8 +901,8 @@ export class IncrementalTsSession {
       getCurrentDirectory: () => VIRTUAL_ROOT,
       getCompilationSettings: () => self.compilerOptions,
       getDefaultLibFileName: () => join(TS_LIB_DIR, 'lib.esnext.d.ts'),
-      fileExists: (fileName) => self.vfs.has(fileName) || readLib(fileName) !== undefined,
-      readFile: (fileName) => (self.vfs.has(fileName) ? self.vfs.get(fileName) : readLib(fileName)),
+      fileExists: (fileName) => self.vfs.has(fileName) || nmRead(fileName) !== undefined || readLib(fileName) !== undefined,
+      readFile: (fileName) => (self.vfs.has(fileName) ? self.vfs.get(fileName) : (nmRead(fileName) ?? readLib(fileName))),
       resolveModuleNames: (moduleNames, containingFile) =>
         moduleNames.map((mod) => {
           const hit = resolveRelativeVPath(containingFile, mod, (c) => self.vfs.has(c));
@@ -898,12 +923,15 @@ export class IncrementalTsSession {
               containingFile,
               self.compilerOptions,
               {
-                fileExists: (f) => self.vfs.has(f),
-                readFile: (f) => (self.vfs.has(f) ? self.vfs.get(f) : undefined),
-                directoryExists: dirHas,
+                fileExists: (f) => self.vfs.has(f) || nmRead(f) !== undefined,
+                readFile: (f) => (self.vfs.has(f) ? self.vfs.get(f) : nmRead(f)),
+                directoryExists: (d) => dirHas(d) || nmDir(d),
                 getCurrentDirectory: () => VIRTUAL_ROOT,
               },
             ).resolvedModule;
+            if (res && nmRead(res.resolvedFileName) !== undefined && !self.vfs.has(res.resolvedFileName)) {
+              return { resolvedFileName: res.resolvedFileName, extension: getTsExtension(res.resolvedFileName), isExternalLibraryImport: true };
+            }
             if (res && self.vfs.has(res.resolvedFileName)) {
               return {
                 resolvedFileName: res.resolvedFileName,

@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.11]
+
+### Fixed
+- **Real `node_modules` typings**: the project's `node_modules` (e.g. `@types/node`) is now overlaid read-only onto the virtual FS. `Buffer`, `http` callbacks etc. resolve like plain `tsc` (no more TS2591/TS7006 false positives), so `strictCheck` can stay on and still catches genuinely new errors such as a missing import. The 0.5.9/0.5.10 noise split remains as a fallback when packages are not installed.
+
 ## [0.5.10]
 
 ### Fixed
