@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.19]
+
+### Changed
+- **Tool-selection nudge for low-cost models.** A benchmark showed a cheap model with tsop attached made 0 tsop calls on a rename task. Server instructions now start with an imperative ("ALWAYS use tsop tools FIRST for rename / signature change / move") and `tsop_rename`, `tsop_signature`, `tsop_move` descriptions lead with "USE THIS ...; do not edit by hand". No behavior change in the engine.
+
 ## [0.5.18]
 
 ### Fixed

@@ -46,12 +46,14 @@ const SERVER_INFO = {
 };
 
 const SERVER_INSTRUCTIONS_FULL = [
+  'ALWAYS use tsop tools FIRST for rename, signature change (add/drop/reorder param) and move/extract of symbols; never hand-edit or search-replace these. One compiler call updates every reference and rolls back on error.',
   'tsop-mcp: local, compiler-backed refactoring (TS via tsc, Python via ast, Rust via rustc); atomic rollback; no telemetry.',
   'Flow: tsop_route (TS) -> map (tsop_map TS / tsop_py_map Python / tsop_poly_map mixed+Rust) -> tsop_inspect / tsop_plan -> apply.',
   'Apply: one TS op -> tsop_rename/signature/move; 2+ TS ops, @organize, @replace/@patch/@create/@addimport -> tsop_apply; Python -> tsop_py_apply; Rust/mixed/signed -> tsop_poly_apply.',
   'After: tsop_verify (receipts), tsop_audit (PR gate), tsop_undo, tsop_history.',
 ].join('\n');
 const SERVER_INSTRUCTIONS_LITE = [
+  'ALWAYS use tsop tools FIRST for rename, signature change and move of symbols; never hand-edit or search-replace these. One compiler call updates every reference and rolls back on error.',
   'tsop-mcp (lite toolset): local, compiler-backed refactoring; atomic rollback; no telemetry.',
   'Flow: tsop_route -> tsop_map -> tsop_inspect / tsop_plan -> tsop_apply (TS, any number of ops incl. a single @rename/@addparam/@move).',
   'Python: tsop_py_apply. Rust/mixed/signed: tsop_poly_apply. Undo: tsop_undo.',
@@ -109,13 +111,13 @@ const TOOLS = [
   },
   {
     name: 'tsop_rename',
-    description: 'Rename one TS symbol (function, class, type, enum, variable, Class.member...) project-wide with tsc verification and rollback. Typed args, no DSL.',
+    description: 'USE THIS for any TS rename; do not edit by hand. Renames a symbol (function, class, type, enum, variable, Class.member...) in all references project-wide, tsc-verified, auto-rollback. Typed args.',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, file: { type: 'string', description: 'File declaring the symbol.' }, oldName: { type: 'string', description: 'Name or Parent.member.' }, newName: { type: 'string', description: 'New identifier.' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'file', 'oldName', 'newName']),
   },
   {
     name: 'tsop_signature',
-    description: 'Add, drop or reorder parameters of one TS function/method/constructor and update all call sites, with tsc verification.',
+    description: 'USE THIS to add, drop or reorder parameters of a TS function/method/constructor; do not edit call sites by hand. Updates all call sites, tsc-verified.',
     annotations: RW,
     inputSchema: obj({
       projectDir: P.projectDir, subDir: P.subDir,
@@ -131,7 +133,7 @@ const TOOLS = [
   },
   {
     name: 'tsop_move',
-    description: 'Move one top-level TS symbol to another (or new) file; moves local deps, updates imports and barrels, tsc-verified.',
+    description: 'USE THIS to move a top-level TS symbol to another (or new) file; do not cut/paste by hand. Moves local deps, updates imports and barrels, tsc-verified.',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, fromFile: { type: 'string', description: 'Source file.' }, symbol: { type: 'string', description: 'Top-level symbol.' }, toFile: { type: 'string', description: 'Destination file (created if new).' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'fromFile', 'symbol', 'toFile']),
   },
