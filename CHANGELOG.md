@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.24]
+
+### Fixed
+- Node 20 startup: `enableCompileCache` is no longer a named import (it is absent before Node 22.1), so the engine loads on Node 20 again.
+
 ## [0.5.23]
 
 ### Fixed

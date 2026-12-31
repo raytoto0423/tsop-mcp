@@ -43,7 +43,9 @@ import {
   verify as cryptoVerify,
 } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { createRequire, enableCompileCache } from 'node:module';
+import * as nodeModule from 'node:module';
+const { createRequire } = nodeModule;
+const enableCompileCache = nodeModule.enableCompileCache;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
