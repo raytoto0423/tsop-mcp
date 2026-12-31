@@ -79,7 +79,7 @@ const TOOLS = [
     name: 'tsop_map',
     description: 'Compact symbol map (~6% of source tokens) of a TypeScript repo; use instead of reading every .ts file. Python: tsop_py_map; mixed/Rust: tsop_poly_map.',
     annotations: RO,
-    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir }, ['projectDir']),
+    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, glob: { type: 'string', description: 'Only files matching this glob or path substring, e.g. "src/api/**".' }, query: { type: 'string', description: 'Only symbols/files containing this text (case-insensitive).' }, maxTokens: { type: 'number', description: 'Truncate the map to about this many tokens.' } }, ['projectDir']),
   },
   {
     name: 'tsop_inspect',
@@ -300,7 +300,7 @@ function handleToolCall(name, rawArgs = {}) {
 
     if (name === 'tsop_map') {
       const proj = loadProjectFromDisk(args.projectDir, { subDir: args.subDir });
-      const res = buildSymbolMap(proj.files);
+      const res = buildSymbolMap(proj.files, { glob: args.glob, query: args.query, maxTokens: args.maxTokens });
       return {
         isError: false,
         content: [
@@ -309,6 +309,7 @@ function handleToolCall(name, rawArgs = {}) {
             text: JSON.stringify(
               {
                 ok: true,
+                ...(res.truncated ? { truncated: true } : {}),
                 fileCount: res.fileCount,
                 sourceTokensEst: res.sourceTokensEst,
                 mapTokensEst: res.mapTokensEst,

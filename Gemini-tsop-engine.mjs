@@ -1201,11 +1201,17 @@ export function computeDiagnosticDelta(beforeFiles, afterFiles, extraOpts = {}, 
 // ============================================================================
 // Compact Symbol Map & Surgical Symbol Inspection
 // ============================================================================
-export function buildSymbolMap(filesMap) {
+export function buildSymbolMap(filesMap, opts = {}) {
+  // v0.5.26: optional filters — glob (file path; `*`/`**` or plain substring), query (case-insensitive symbol/file substring), maxTokens (truncate).
+  const globOpt = opts && opts.glob ? String(opts.glob) : '';
+  const queryOpt = opts && opts.query ? String(opts.query).toLowerCase() : '';
+  const maxTokens = opts && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0 ? opts.maxTokens : 0;
+  const globRe = globOpt && /[*?]/.test(globOpt) ? new RegExp('^' + globOpt.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '\u0000').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\u0000/g, '.*') + '$') : null;
   const lines = [];
   let totalSourceChars = 0;
   for (const [rel, src] of Object.entries(filesMap).sort()) {
     totalSourceChars += src.length;
+    if (globOpt && !(globRe ? globRe.test(rel) : rel.includes(globOpt))) continue;
     const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.ESNext, true);
     const items = [];
     const imports = [];
@@ -1275,11 +1281,28 @@ export function buildSymbolMap(filesMap) {
       }
     }
     const lineCount = src.split('\n').length;
+    let shown = items;
+    if (queryOpt && !rel.toLowerCase().includes(queryOpt)) {
+      shown = items.filter((it) => it.toLowerCase().includes(queryOpt));
+      if (!shown.length) continue;
+    }
     lines.push(`FILE ${rel} (${lineCount}L)${imports.length ? ' | imports: ' + imports.join('; ') : ''}`);
-    for (const it of items) lines.push(`  ${it}`);
+    for (const it of shown) lines.push(`  ${it}`);
+  }
+  let truncated = false;
+  if (maxTokens) {
+    let used = 0;
+    const kept = [];
+    for (const ln of lines) {
+      used += estimateTokens(ln) + 1;
+      if (used > maxTokens) { truncated = true; break; }
+      kept.push(ln);
+    }
+    if (truncated) { lines.length = 0; lines.push(...kept, `... truncated at maxTokens=${maxTokens}; narrow with glob/query`); }
   }
   const mapText = lines.join('\n');
   return {
+    truncated,
     mapText,
     fileCount: Object.keys(filesMap).length,
     sourceTokensEst: estimateTokens('x'.repeat(totalSourceChars)),
@@ -2140,7 +2163,12 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
     const checker = program.getTypeChecker();
     const implDecl = decls.find((d) => d.body) || decls[0];
     const oldCount = realParams(implDecl).filter((p) => !p.dotDotDotToken).length;
-    const refs = service.findReferences(vp, nameNode.getStart(sf)) || [];
+    // v0.5.26: follow `const g = f` aliases so a callback passed through g (arr.map(g)) is guarded too.
+    const optQueue = [{ fileName: vp, pos: nameNode.getStart(sf) }];
+    const optSeen = new Set([`${vp}:${nameNode.getStart(sf)}`]);
+    while (optQueue.length) {
+    const { fileName: qFile, pos: qPos } = optQueue.shift();
+    const refs = service.findReferences(qFile, qPos) || [];
     for (const sym of refs) {
       for (const ref of sym.references) {
         if (ref.isDefinition) continue;
@@ -2149,6 +2177,15 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
         const rSf = program.getSourceFile(ref.fileName);
         if (findEnclosingCall(rSf, ref.textSpan.start, isConstructor)) continue;
         const kind = classifyNonCallRef(rSf, ref.textSpan.start);
+        if (kind === 'alias') {
+          const idn0 = deepestNodeAt(rSf, ref.textSpan.start);
+          const vd = idn0 && idn0.parent;
+          if (vd && ts.isVariableDeclaration(vd) && vd.initializer === idn0 && ts.isIdentifier(vd.name)) {
+            const key = `${ref.fileName}:${vd.name.getStart(rSf)}`;
+            if (!optSeen.has(key)) { optSeen.add(key); optQueue.push({ fileName: ref.fileName, pos: vd.name.getStart(rSf) }); }
+          }
+          continue;
+        }
         if (kind === 'method') throw new Error(`@addparam cannot safely add an optional parameter: ${funcName} is used with bind/call/apply in ${rRel}, so the new parameter could receive a caller-supplied value.`);
         if (kind === 'value') {
           const idn = deepestNodeAt(rSf, ref.textSpan.start);
@@ -2165,6 +2202,7 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
           }
         }
       }
+    }
     }
   }
   return applySpans(filesMap, editsByFile);
@@ -3049,6 +3087,14 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
       changed = false;
       for (const st of toSf.statements) {
         if (ts.isImportDeclaration(st)) continue;
+        // v0.5.26: multi-declarator statements (`const a = 1, f = () => MOVED;`) taint each declarator by name.
+        if (ts.isVariableStatement(st) && st.declarationList.declarations.length > 1) {
+          for (const dc of st.declarationList.declarations) {
+            if (!ts.isIdentifier(dc.name) || tainted.has(dc.name.text)) continue;
+            if (mentions([dc], tainted)) { tainted.add(dc.name.text); changed = true; }
+          }
+          continue;
+        }
         const nm = declName(st);
         if (!nm || tainted.has(nm)) continue;
         if (mentions([st], tainted)) { tainted.add(nm); changed = true; }
@@ -4236,7 +4282,7 @@ export function routeEditTask(taskDescription, stats = {}) {
 
   const structuralPatterns = [
     { re: /\brename\b|이름\s*변경|리네임|개명/, op: '@rename', weight: 3 },
-    { re: /\b(?:add\s+param|parameter)\b|인자\s*추가|파라미터\s*추가|매개변수\s*추가|시그니처/, op: '@addparam', weight: 3 },
+    { re: /\b(?:add|append|introduce)\s+(?:a\s+|an\s+|the\s+|new\s+|extra\s+|optional\s+)*(?:param(?:eter)?s?|arg(?:ument)?s?)\b|\bnew\s+param(?:eter)?\b|(?:인자|인수|파라미터|매개\s*변수)(?:를|을|도)?\s*(?:새로\s*)?(?:추가|넣)|시그니처\s*(?:변경|수정)/, op: '@addparam', weight: 3 },
     { re: /\b(?:drop|remove)\s+param|인자\s*(?:제거|삭제)|파라미터\s*(?:삭제|제거)|매개변수\s*(?:삭제|제거)/, op: '@dropparam', weight: 3 },
     { re: /\b(?:reorder|swap\s+param)\b|순서\s*변경|인자\s*순서/, op: '@reorderparam', weight: 3 },
     { re: /\b(?:move\s+\S+\s+to|move\s+(?:symbol|function|class|interface|type|file|to)|extract\s+to)\b|분리|파일\s*이동|모듈\s*분리/, op: '@move', weight: 3 },

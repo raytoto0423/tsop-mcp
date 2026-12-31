@@ -2,6 +2,16 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.26]
+
+### Fixed
+- Router: "fix parameter validation inside function" and Korean "인자 검증 버그 수정" no longer route to `@addparam`; real add-param phrasing (EN/KO) still does.
+- `@addparam` optional-param guard now follows `const g = f` aliases, so `arr.map(g)` is refused instead of passing the index into the new parameter.
+- `@move`: other declarators in the same multi-declarator statement that use the moved symbol at load time are now detected.
+
+### Added
+- `tsop_map` accepts `glob`, `query` and `maxTokens` filters (`truncated: true` when cut).
+
 ## [0.5.25]
 
 ### Fixed
