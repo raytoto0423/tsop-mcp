@@ -1,6 +1,6 @@
 {
   "name": "tsop-mcp",
-  "version": "0.5.24",
+  "version": "0.5.25",
   "mcpName": "io.github.raytoto0423/tsop-mcp",
   "description": "Compiler-backed semantic refactoring MCP server & CLI (TS-Op + Py-Op + Rs-Op) with atomic rollback, Ed25519 receipts, and Git PR audit.",
   "type": "module",

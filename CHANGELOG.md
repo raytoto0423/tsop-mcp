@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.25]
+
+### Fixed
+- CI: commit the missing `Claude-v0523-probe.mjs` test helper (the 0.5.23 regression test imported it).
+
 ## [0.5.24]
 
 ### Fixed
