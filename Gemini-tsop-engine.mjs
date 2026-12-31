@@ -1745,18 +1745,33 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
     for (const psf of program.getSourceFiles()) {
       if (program.isSourceFileDefaultLibrary(psf) || !(fromVPath(psf.fileName) in filesMap)) continue;
       (function scan(n) {
-        if (ts.isObjectLiteralExpression(n) && n.properties.some((q) => ts.isSpreadAssignment(q))) {
-          const keys = (rename) => {
+        // v0.5.23: also treat Object.assign(target, ...sources) as spread-like (later sources overwrite earlier keys), and
+        // expand union/intersection spread types to the properties of EVERY member (getPropertiesOfType(A|B) only returns shared ones).
+        const isObjAssign = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'assign'
+          && ts.isIdentifier(n.expression.expression) && n.expression.expression.text === 'Object' && n.arguments.length > 1;
+        const isSpreadLit = ts.isObjectLiteralExpression(n) && n.properties.some((q) => ts.isSpreadAssignment(q));
+        if (isSpreadLit || isObjAssign) {
+          const allProps = (t) => {
+            const parts = t.isUnion() ? t.types : [t];
+            const seen = new Map();
+            for (const pt of parts) for (const p of checker.getPropertiesOfType(pt)) if (!seen.has(p.getName())) seen.set(p.getName(), p);
+            return [...seen.values()];
+          };
+          const items = isObjAssign ? [...n.arguments].map((e) => (ts.isObjectLiteralExpression(e) ? { lit: e } : { spreadExpr: e })) : n.properties.map((q) => (ts.isSpreadAssignment(q) ? { spreadExpr: q.expression } : { prop: q }));
+          const flat = [];
+          for (const it of items) { if (it.lit) for (const q of it.lit.properties) flat.push(ts.isSpreadAssignment(q) ? { spreadExpr: q.expression } : { prop: q }); else flat.push(it); }
+          const keys = (rename, sub) => {
             const out = [];
-            for (const q of n.properties) {
-              if (ts.isSpreadAssignment(q)) {
-                const t = checker.getTypeAtLocation(q.expression);
-                for (const p of checker.getPropertiesOfType(t)) out.push(rename && isOld(p) ? newName : p.getName());
+            for (const it of flat) {
+              const q = it.prop;
+              if (it.spreadExpr) {
+                const t = checker.getTypeAtLocation(it.spreadExpr);
+                for (const p of (sub && sub.it === it ? checker.getPropertiesOfType(sub.t) : allProps(t))) out.push(rename && isOld(p) ? newName : p.getName());
               } else if (q.name && (ts.isIdentifier(q.name) || ts.isStringLiteralLike(q.name))) {
                 const ps = checker.getSymbolAtLocation(q.name);
                 let hit = !!(ps && isOld(ps));
                 if (!hit && rename && q.name.text === idNode.text) {
-                  const ct = checker.getContextualType(n);
+                  const ct = checker.getContextualType(ts.isObjectLiteralExpression(q.parent) ? q.parent : n);
                   const cp = ct && checker.getPropertyOfType(ct, q.name.text);
                   hit = !!(cp && isOld(cp));
                 }
@@ -1766,9 +1781,11 @@ export function opRename(filesMap, relFile, symbolName, newName, extraOpts = {},
             return out;
           };
           const dup = (arr) => new Set(arr.filter((k, i) => arr.indexOf(k) !== i));
-          const before = dup(keys(false));
-          for (const k of dup(keys(true))) {
-            if (!before.has(k)) {
+          // one scenario per union member of each spread (a spread of A|B takes only ONE branch at runtime)
+          const scenarios = [undefined];
+          for (const it of flat) if (it.spreadExpr) { const t = checker.getTypeAtLocation(it.spreadExpr); if (t.isUnion()) for (const m of t.types.slice(0, 8)) scenarios.push({ it, t: m }); }
+          for (const sc of scenarios) for (const k of dup(keys(true, sc))) {
+            if (!dup(keys(false, sc)).has(k)) {
               throw new Error(`@rename cannot safely rename ${symbolName} -> ${newName}: object literal with spread in ${fromVPath(psf.fileName)} would get a duplicate key "${k}" so a later value silently overwrites an earlier one. Choose a different name.`);
             }
           }
@@ -2687,18 +2704,49 @@ function prependAfterShebang(text, header) {
   return text.slice(0, off) + header + text.slice(off);
 }
 
-// v0.5.20: does this top-level statement do work at module load (init code), beyond pure declarations?
+// v0.5.22: does this expression/node evaluate anything with observable effects at load time (calls, new, tagged templates,
+// assignments, ++/--, delete, await, dynamic import)? Function/class bodies are skipped (not executed at declaration) except where noted.
+function nodeHasLoadEffect(root) {
+  let eff = false;
+  (function w(n) {
+    if (eff) return;
+    if (ts.isFunctionLike(n)) return;
+    if (ts.isClassLike(n)) { if (classHasLoadEffect(n)) eff = true; return; }
+    if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n) || ts.isDeleteExpression(n) || ts.isAwaitExpression(n)) { eff = true; return; }
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) { eff = true; return; }
+    if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) { eff = true; return; }
+    ts.forEachChild(n, w);
+  })(root);
+  return eff;
+}
+// class declarations run static blocks / static field initializers / decorators / computed keys at definition time.
+function classHasLoadEffect(c) {
+  if (ts.canHaveDecorators(c) && (ts.getDecorators(c) || []).length) return true;
+  if (c.heritageClauses && c.heritageClauses.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword && h.types.some((t) => nodeHasLoadEffect(t.expression)))) return true;
+  for (const m of c.members) {
+    if (ts.isClassStaticBlockDeclaration(m)) return true;
+    if (ts.canHaveDecorators(m) && (ts.getDecorators(m) || []).length) return true;
+    if (m.name && ts.isComputedPropertyName(m.name) && nodeHasLoadEffect(m.name.expression)) return true;
+    if (ts.isPropertyDeclaration(m) && m.initializer && (ts.getCombinedModifierFlags(m) & ts.ModifierFlags.Static) && nodeHasLoadEffect(m.initializer)) return true;
+  }
+  return false;
+}
+// v0.5.20/0.5.22: does this top-level statement do work at module load (init code), beyond pure declarations?
 function stmtHasTopLevelSideEffect(st) {
-  if (ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isExportAssignment(st) || ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)
-    || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st) || st.kind === ts.SyntaxKind.EmptyStatement) return false;
+  if (st.kind === ts.SyntaxKind.EmptyStatement || ts.isImportDeclaration(st) || ts.isExportDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || ts.isFunctionDeclaration(st)) return false;
+  if (ts.isClassDeclaration(st)) return classHasLoadEffect(st);
+  if (ts.isExportAssignment(st)) return nodeHasLoadEffect(st.expression);
+  if (ts.isEnumDeclaration(st)) return st.members.some((m) => m.initializer && nodeHasLoadEffect(m.initializer));
+  if (ts.isModuleDeclaration(st)) {
+    if (st.modifiers && st.modifiers.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return false;
+    const body = st.body;
+    if (!body) return false;
+    if (ts.isModuleBlock(body)) return body.statements.some(stmtHasTopLevelSideEffect);
+    return stmtHasTopLevelSideEffect(body);
+  }
   if (ts.isVariableStatement(st)) {
-    let eff = false;
-    (function w(n) {
-      if (eff || ts.isFunctionLike(n) || ts.isClassLike(n)) return;
-      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) { eff = true; return; }
-      ts.forEachChild(n, w);
-    })(st.declarationList);
-    return eff;
+    if (st.modifiers && st.modifiers.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) return false;
+    return nodeHasLoadEffect(st.declarationList);
   }
   return true;
 }
@@ -4028,10 +4076,9 @@ export function readJournalEntries(journalFile) {
 
 export function appendJournalEntry(journalFile, entry) {
   const jdir = dirname(journalFile);
-  const jdirNew = !existsSync(jdir);
   mkdirSync(jdir, { recursive: true });
   // Keep the journal dir out of the user's git working tree (self-ignoring dir, like .pytest_cache).
-  if (jdirNew && basename(jdir) === '.tsop') {
+  if (basename(jdir) === '.tsop') {
     try { writeFileSync(join(jdir, '.gitignore'), '*\n', { encoding: 'utf8', flag: 'wx' }); } catch {}
   }
   appendFileSync(journalFile, JSON.stringify(entry) + '\n', 'utf8');

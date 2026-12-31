@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.23]
+
+### Fixed
+- `@rename` spread guard: also refuses collisions through union-typed spreads (`{ ...(c ? a : b), q }`, checked per union member) and `Object.assign(target, ...sources)`. Regression: `Claude-v0523-ts-test.mjs`.
+
 ## [0.5.21]
 
 ### Fixed
