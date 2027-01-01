@@ -9,15 +9,27 @@ on:
       dry_run:
         description: "Run npm publish --dry-run instead of publishing"
         required: false
-        default: "true"
+        default: true
         type: boolean
+      lock_probe:
+        description: "Test the publish gate with an intentional lock mismatch (dry run only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    with:
+      lock_probe: ${{ inputs.lock_probe || false }}
+
   verify-and-publish:
+    needs: verify
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     environment: npm-release
     steps:
@@ -45,7 +57,7 @@ jobs:
           fi
 
       - name: Install dependencies
-        run: npm ci || npm install --no-audit --no-fund
+        run: npm ci
 
       - name: Run smoke & CLI verification
         run: |
@@ -53,12 +65,8 @@ jobs:
           node ./Gemini-tsop-cli.mjs plan ./GPT-example --ops "@rename GPT-price.ts price -> totalPrice" --json
 
       - name: Pack dry-run check
-        run: npm pack --dry-run
+        run: npm publish --dry-run --access public
 
       - name: Publish to npm via OIDC Trusted Publishing (with provenance)
-        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        if: ${{ github.event_name == 'push' || (inputs.dry_run == false && !inputs.lock_probe) }}
         run: npm publish --provenance --access public
-
-      - name: Dry-run publish (manual dispatch default)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true }}
-        run: npm publish --dry-run --access public

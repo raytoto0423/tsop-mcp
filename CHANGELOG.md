@@ -2,6 +2,10 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.29]
+
+- Require locked installs and successful regression and MCP tests on Node 20, 22 and 24 before tag or manual publication.
+
 ## [0.5.28]
 
 ### Fixed
