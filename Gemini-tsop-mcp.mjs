@@ -111,13 +111,13 @@ const TOOLS = [
   },
   {
     name: 'tsop_rename',
-    description: 'USE THIS for any TS rename; do not edit by hand. Renames a symbol (function, class, type, enum, variable, Class.member...) in all references project-wide, tsc-verified, auto-rollback. Typed args.',
+    description: 'USE THIS for any TS rename (no hand edits). All references updated, tsc-verified, auto-rollback.',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, file: { type: 'string', description: 'File declaring the symbol.' }, oldName: { type: 'string', description: 'Name or Parent.member.' }, newName: { type: 'string', description: 'New identifier.' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'file', 'oldName', 'newName']),
   },
   {
     name: 'tsop_signature',
-    description: 'USE THIS to add, drop or reorder parameters of a TS function/method/constructor; do not edit call sites by hand. Updates all call sites, tsc-verified.',
+    description: 'USE THIS to add/drop/reorder TS function params (no hand edits). All call sites updated, tsc-verified.',
     annotations: RW,
     inputSchema: obj({
       projectDir: P.projectDir, subDir: P.subDir,
@@ -133,7 +133,7 @@ const TOOLS = [
   },
   {
     name: 'tsop_move',
-    description: 'USE THIS to move a top-level TS symbol to another (or new) file; do not cut/paste by hand. Moves local deps, updates imports and barrels, tsc-verified.',
+    description: 'USE THIS to move a top-level TS symbol to another file (no cut/paste). Imports updated, tsc-verified. Whole-file moves: not supported.',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, fromFile: { type: 'string', description: 'Source file.' }, symbol: { type: 'string', description: 'Top-level symbol.' }, toFile: { type: 'string', description: 'Destination file (created if new).' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'fromFile', 'symbol', 'toFile']),
   },
@@ -224,6 +224,28 @@ const SUPPORTED_PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-
 
 class ToolArgError extends Error {}
 
+// Recovery hint on refusal: a bare error makes weak models give up or hand-edit everything; say what to do next.
+function recoveryHint(res) {
+  if (!res || res.ok) return res;
+  const t = typeof res.error === 'string' ? res.error : res.error?.message ?? res.message ?? '';
+  let h;
+  if (/rollback failed|failed to (roll back|restore)|partial write/i.test(t))
+    return { ...res, nextStep: 'Stop and inspect the working tree before making further changes.' };
+  if (/^Param not found:/i.test(t))
+    h = 'Check the parameter name against the current function signature.';
+  else if (/^Directory not found:/i.test(t))
+    h = 'Check projectDir and subDir.';
+  else if (/^(symbol|function|file|module|declaration) not found|^cannot find|^unknown (symbol|file)\b/i.test(t))
+    h = 'Check the file path and exact symbol name (tsop_map with query).';
+  else if (/conflict|already (declared|declares|exists|imports)|collision|shadow|re-?export/i.test(t))
+    h = 'Check for a name or path clash before choosing a different name or target.';
+  else if (/not found|cannot find|no such|does not exist|unknown symbol/i.test(t))
+    h = 'Check the file path and exact symbol name (tsop_map with query).';
+  else h = 'Review the reported error and check the working tree.';
+  return { ...res, nextStep: h + ' After correcting the cause, retry once with dryRun:true.' };
+}
+
+
 // Validate + normalize tool arguments against the advertised inputSchema so that malformed input yields a
 // clear, model-correctable message instead of a Node internal error ("paths[0] must be of type string",
 // "rawText.replace is not a function") and so that string booleans such as dryRun:"false" are not truthy.
@@ -274,7 +296,16 @@ function normalizeArgs(tool, raw) {
   return out;
 }
 
+const HINT_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply']);
 function handleToolCall(name, rawArgs = {}) {
+  const r = handleToolCallInner(name, rawArgs);
+  if (!r || !r.isError || !HINT_TOOLS.has(name)) return r;
+  try {
+    const res = JSON.parse(r.content[0].text);
+    return { ...r, content: [{ type: 'text', text: JSON.stringify(recoveryHint(res), null, 2) }] };
+  } catch { return r; }
+}
+function handleToolCallInner(name, rawArgs = {}) {
   const tool = TOOL_BY_NAME.get(name);
   if (!tool) return null; // caller reports JSON-RPC -32602 (unknown tool)
   let args;

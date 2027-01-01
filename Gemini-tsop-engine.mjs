@@ -696,13 +696,14 @@ export function loadProjectFromDisk(rootDir, opts = {}) {
 
 // Windows: antivirus/indexers can briefly lock files -> renameSync throws EPERM/EBUSY/EACCES. Back off, then fall back to
 // an in-place write (the caller's rollback still restores every earlier file if this also fails).
-function renameWithRetry(tmp, target, text) {
+function renameWithRetry(tmp, target, text, track) {
   const delays = [5, 10, 20, 40, 80, 160, 320];
   for (let i = 0; ; i++) {
     try { renameSync(tmp, target); return; }
     catch (err) {
       if (!['EPERM', 'EBUSY', 'EACCES'].includes(err && err.code)) throw err;
       if (i >= delays.length) {
+        track();
         writeFileSync(target, text, 'utf8');
         try { unlinkSync(tmp); } catch { /* ignore */ }
         return;
@@ -720,12 +721,15 @@ export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineE
   // (locked file on Windows, EACCES, ENOSPC...) every file already written is restored byte-for-byte, so the
   // project is never left half-refactored without a journal entry.
   const done = []; // { target, original: Buffer|null }
+  const failures = [];
   const rollbackWrites = () => {
     for (const { target, original } of done.reverse()) {
       try {
         if (original === null) unlinkSync(target);
         else writeFileSync(target, original);
-      } catch { /* best effort */ }
+      } catch (err) {
+        if (original !== null || err.code !== 'ENOENT') failures.push(target + ' (' + err.message + ')');
+      }
     }
   };
   try {
@@ -739,22 +743,30 @@ export function writeChangedFilesToDisk(scanRoot, beforeFiles, afterFiles, lineE
       const eol = lineEndings[rel] || '\n';
       const outText = eol === '\r\n' ? nextText.replace(/\n/g, '\r\n') : nextText;
       let original = null;
-      try { original = readFileSync(target); } catch { original = null; }
+      try { original = readFileSync(target); } catch (err) {
+        if (!isNew || err.code !== 'ENOENT') throw err;
+      }
       const tmp = `${target}.tsop-tmp-${process.pid}-${Date.now()}`;
       try {
         writeFileSync(tmp, outText, 'utf8');
-        renameWithRetry(tmp, target, outText);
+        let tracked = false;
+        const track = () => {
+          if (!tracked) done.push({ target, original });
+          tracked = true;
+        };
+        renameWithRetry(tmp, target, outText, track);
+        track();
       } catch (err) {
         try { unlinkSync(tmp); } catch { /* ignore */ }
         throw err;
       }
-      done.push({ target, original });
       written.push(rel);
       if (isNew) created.push(rel);
     }
   } catch (err) {
     rollbackWrites();
     if (cacheEntry) cacheEntry.needsFullScan = true;
+    if (failures.length) throw new Error('Write failed: ' + err.message + '. Rollback failed: ' + failures.join(', '));
     throw new Error(`Write failed, all partial changes were restored: ${err?.message || err}`);
   }
   if (cacheEntry) {
