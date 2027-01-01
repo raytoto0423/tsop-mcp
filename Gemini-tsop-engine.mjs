@@ -3049,6 +3049,18 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
     addEdit(fromRel, start, end, '');
   }
 
+  // A sole named dependency can become unused after extraction. Preserve runtime initialization.
+  for (const st of fromSf.statements) {
+    if (!ts.isImportDeclaration(st) || st.attributes) continue;
+    const ic = st.importClause, nb = ic?.namedBindings;
+    if (!nb || ic.name || !ts.isNamedImports(nb) || nb.elements.length !== 1) continue;
+    const el = nb.elements[0], name = el.name.text;
+    if (!movedRefs.has(name) || /\/[*\/]/.test(st.getText(fromSf))) continue;
+    if (fromSf.statements.some(other => other !== st && !movedStmts.includes(other) && other.getFullText(fromSf).includes(name))) continue;
+    const bare = ic.isTypeOnly || el.isTypeOnly ? '' : "import " + st.moduleSpecifier.getText(fromSf) + (st.getText(fromSf).endsWith(';') ? ';' : '');
+    addEdit(fromRel, st.getStart(fromSf), st.getEnd(), bare);
+  }
+
   for (const helperName of helpersToExportInFrom) {
     const st0 = fromDecls.get(helperName);
     const group = ts.isFunctionDeclaration(st0) ? fromSf.statements.filter((o) => ts.isFunctionDeclaration(o) && o.name?.text === helperName) : [st0];
@@ -3195,6 +3207,9 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
         if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isConstructorDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return;
         if (ts.isIdentifier(n) && names.has(n.text)) {
           const par = n.parent;
+          // Binding a deferred function does not execute its body. Calls still count.
+          if (par && ts.isVariableDeclaration(par) && par.name === n && par.initializer &&
+              (ts.isArrowFunction(par.initializer) || ts.isFunctionExpression(par.initializer))) return;
           if (!(par && ts.isPropertyAccessExpression(par) && par.name === n)) hit.add(n.text);
         }
         ts.forEachChild(n, visit);
@@ -3274,8 +3289,12 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
   // 6. Rewrite imports & barrel re-exports in ALL other files in the repository
   const fromVp = toVPath(fromRel);
   for (const [rel, src] of Object.entries(filesMap)) {
+    // Named bindings mention the symbol, namespace and wildcard clauses use *.
+    // Escapes can hide identifiers, so always parse those files.
     if (rel === fromRel) continue;
-    const sf = ts.createSourceFile(rel, src, ts.ScriptTarget.ESNext, true);
+    if (!src.includes('\\') && (!src.includes('from') ||
+        (!src.includes(symbolName) && !src.includes('*')))) continue;
+    const sf = rel === toRel && toSf ? toSf : ts.createSourceFile(rel, src, ts.ScriptTarget.ESNext, true);
     const newImportsForFile = [];
 
     for (const st of sf.statements) {
@@ -3327,6 +3346,12 @@ export function opMoveSymbol(filesMap, fromRel, symbolName, toRel, extraOpts = {
 
         if (rel !== toRel) {
           const newSpec = computeModuleSpecifier(rel, toRel, localExt);
+          if (!kept.length && !st.importClause.name && (!fromHasSideEffects || isWholeType)) {
+            const start = st.moduleSpecifier.getStart(sf);
+            const literal = src[start] === "'" && !newSpec.includes("'") ? "'" + newSpec + "'" : JSON.stringify(newSpec);
+            addEdit(rel, start, st.moduleSpecifier.getEnd(), literal);
+            continue;
+          }
           for (const el of matched) {
             const isElType = isWholeType || !!el.isTypeOnly;
             const aliasPart = el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text;

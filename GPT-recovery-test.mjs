@@ -71,3 +71,19 @@ for(const mode of ['partial','restore','read','success']){
   fs.rmSync(root,{recursive:true});
  }
 }
+import { opMoveSymbol } from './Gemini-tsop-engine.mjs';
+for (const init of ['() => moved()', 'function () { return moved() }']) {
+  const source = 'const helper = 1; export const moved = () => helper; export const later = ' + init + ';';
+  const move = suffix => opMoveSymbol({'a.ts': source + suffix}, 'a.ts', 'moved', 'b.ts');
+  assert.match(move('')['b.ts'], /export const moved/);
+  assert.throws(() => move('later();'), /circular import/);
+  assert.throws(() => move('const via = () => later(); via();'), /circular import/);
+}
+console.log('Deferred move and eager cycle checks passed (6/6)');
+{
+  const files = {'a.ts':"import { dep } from './d'\nexport const fn = () => dep()", 'd.ts':'export function dep() {}', 'use.ts':"// keep\nimport { fn as run } from './a'\nrun()"};
+  const move = extra => opMoveSymbol({...files,'a.ts':files['a.ts']+extra},'a.ts','fn','b.ts');
+  assert.match(move('')['a.ts'], /import '\.\/d'/);
+  assert.match(move('\nexport const other = dep')['a.ts'], /import \{ dep \}/);
+  assert.equal(move('')['use.ts'], files['use.ts'].replace('./a','./b'));
+}

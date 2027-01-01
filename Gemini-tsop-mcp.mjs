@@ -46,14 +46,14 @@ const SERVER_INFO = {
 };
 
 const SERVER_INSTRUCTIONS_FULL = [
-  'ALWAYS use tsop tools FIRST for rename, signature change (add/drop/reorder param) and move/extract of symbols; never hand-edit or search-replace these. One compiler call updates every reference and rolls back on error.',
+  'Use TS-Op for renames, moves and signature changes. For a local optional/default parameter plus body edit with unchanged callers, edit together and test unless compiler safeguards are required.',
   'tsop-mcp: local, compiler-backed refactoring (TS via tsc, Python via ast, Rust via rustc); atomic rollback; no telemetry.',
   'Flow: tsop_route (TS) -> map (tsop_map TS / tsop_py_map Python / tsop_poly_map mixed+Rust) -> tsop_inspect / tsop_plan -> apply.',
   'Apply: one TS op -> tsop_rename/signature/move; 2+ TS ops, @organize, @replace/@patch/@create/@addimport -> tsop_apply; Python -> tsop_py_apply; Rust/mixed/signed -> tsop_poly_apply.',
   'After: tsop_verify (receipts), tsop_audit (PR gate), tsop_undo, tsop_history.',
 ].join('\n');
 const SERVER_INSTRUCTIONS_LITE = [
-  'ALWAYS use tsop tools FIRST for rename, signature change and move of symbols; never hand-edit or search-replace these. One compiler call updates every reference and rolls back on error.',
+  'Use TS-Op for renames, moves and signature changes. For a local optional/default parameter plus body edit with unchanged callers, edit together and test unless compiler safeguards are required.',
   'tsop-mcp (lite toolset): local, compiler-backed refactoring; atomic rollback; no telemetry.',
   'Flow: tsop_route -> tsop_map -> tsop_inspect / tsop_plan -> tsop_apply (TS, any number of ops incl. a single @rename/@addparam/@move).',
   'Python: tsop_py_apply. Rust/mixed/signed: tsop_poly_apply. Undo: tsop_undo.',
@@ -117,7 +117,7 @@ const TOOLS = [
   },
   {
     name: 'tsop_signature',
-    description: 'USE THIS to add/drop/reorder TS function params (no hand edits). All call sites updated, tsc-verified.',
+    description: 'Add/drop/reorder TS params and update callers with tsc verification. Body edits are separate.',
     annotations: RW,
     inputSchema: obj({
       projectDir: P.projectDir, subDir: P.subDir,
@@ -133,7 +133,7 @@ const TOOLS = [
   },
   {
     name: 'tsop_move',
-    description: 'USE THIS to move a top-level TS symbol to another file (no cut/paste). Imports updated, tsc-verified. Whole-file moves: not supported.',
+    description: 'Move one top-level TS symbol and update imports. dryRun previews only. If applied=true, do not repeat the move or manually rewrite updated imports. Check changedFiles and warnings.',
     annotations: RW,
     inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, fromFile: { type: 'string', description: 'Source file.' }, symbol: { type: 'string', description: 'Top-level symbol.' }, toFile: { type: 'string', description: 'Destination file (created if new).' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'fromFile', 'symbol', 'toFile']),
   },

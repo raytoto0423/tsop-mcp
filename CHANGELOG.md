@@ -2,6 +2,16 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.28]
+
+### Fixed
+- `@move`: binding a deferred function (arrow/function expression) no longer counts as load-time execution, so valid moves are no longer refused.
+- `@move`: a sole import left unused after extraction is kept as a bare side-effect import to preserve runtime init order.
+- `@move`: importers whose named imports all move are retargeted in place; unrelated files are skipped (faster).
+
+### Changed
+- Server instructions: simple local optional-parameter edits with unchanged callers may be done by hand; compiler-backed tools stay the default for renames, moves and signature changes.
+
 ## [0.5.27]
 
 ### Fixed
