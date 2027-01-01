@@ -2,6 +2,12 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.27]
+
+### Fixed
+- Symbol/file/param not-found errors now give the real cause and the correct next step instead of a misleading name-clash hint.
+- Composite refactors: if a write failure leaves a file damaged and recovery also fails, the result is reported as a failure with the affected file paths (previously shown as recovered).
+
 ## [0.5.26]
 
 ### Fixed
