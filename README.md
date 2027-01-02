@@ -86,6 +86,23 @@ Set `TSOP_EXPERIMENTAL_AIL=1` to expose 2 experimental line-edit tools (`tsop_ai
 
 ---
 
+## Results & Limits (measured, not marketing)
+
+| Scenario | Result | Notes |
+| :--- | :--- | :--- |
+| Multi-file structural refactors (rename / addparam / move) | Output tokens down **96–99.8%** vs. search-replace diffs | 108/108 regression tests pass |
+| Simple edits on 40 real public-repo tasks (opt-in AIL module) | 40/40 correct, total cost down **60–64%** vs. full-file rewrite | one model (Claude Sonnet 5.5) only |
+| Complex edits (signature + call sites, 2-file) | 40/40 correct, total cost down **44%** | lower confidence bound is below 40% |
+| Brand-new code generation | ~35% cheaper, 17/18 correct | weakest case |
+
+**Not measured yet:** other models (GPT, Gemini), prompt caching, comparison with existing libraries. **Not for:** single-function logic edits (`tsop_route` will tell the agent to edit directly).
+
+Try it without installing:
+
+    npx -y tsop-mcp plan ./my-project --ops "@rename src/price.ts price -> totalPrice" --json
+
+Found a bug? Open an issue — bugs are fixed and released quickly.
+
 ## Status & Scope (Public Beta)
 
 - **Best suited for:** Multi-file structural refactorings (`@rename`, `@addparam`, `@removeparam`, `@reorderparam`, `@move`, `@organize`) across TypeScript (and polyglot Python/Rust repos).
