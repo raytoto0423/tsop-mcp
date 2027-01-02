@@ -228,21 +228,26 @@ class ToolArgError extends Error {}
 function recoveryHint(res) {
   if (!res || res.ok) return res;
   const t = typeof res.error === 'string' ? res.error : res.error?.message ?? res.message ?? '';
-  let h;
+  let h, kind = 'other';
   if (/rollback failed|failed to (roll back|restore)|partial write/i.test(t))
-    return { ...res, nextStep: 'Stop and inspect the working tree before making further changes.' };
+    return { ...res, nextStep: 'Stop and inspect the working tree before making further changes.', fallbackAction: { action: 'stop', retry: false, then: 'inspect working tree' } };
   if (/^Param not found:/i.test(t))
-    h = 'Check the parameter name against the current function signature.';
+    h = 'Check the parameter name against the current function signature.', kind = 'input';
   else if (/^Directory not found:/i.test(t))
-    h = 'Check projectDir and subDir.';
+    h = 'Check projectDir and subDir.', kind = 'input';
   else if (/^(symbol|function|file|module|declaration) not found|^cannot find|^unknown (symbol|file)\b/i.test(t))
-    h = 'Check the file path and exact symbol name (tsop_map with query).';
+    h = 'Check the file path and exact symbol name (tsop_map with query).', kind = 'lookup';
   else if (/conflict|already (declared|declares|exists|imports)|collision|shadow|re-?export/i.test(t))
-    h = 'Check for a name or path clash before choosing a different name or target.';
+    h = 'Check for a name or path clash before choosing a different name or target.', kind = 'conflict';
   else if (/not found|cannot find|no such|does not exist|unknown symbol/i.test(t))
-    h = 'Check the file path and exact symbol name (tsop_map with query).';
+    h = 'Check the file path and exact symbol name (tsop_map with query).', kind = 'lookup';
   else h = 'Review the reported error and check the working tree.';
-  return { ...res, nextStep: h + ' After correcting the cause, retry once with dryRun:true.' };
+  // Machine-readable fallback so a model does not loop on the same refused call or hand-edit everything.
+  const fallbackAction = kind === 'lookup' ? { action: 'lookup', tool: 'tsop_map', retry: true, retryWith: { dryRun: true }, maxRetries: 1 }
+    : kind === 'input' ? { action: 'fix-input', retry: true, retryWith: { dryRun: true }, maxRetries: 1 }
+    : kind === 'conflict' ? { action: 'change-target', retry: true, retryWith: { dryRun: true }, maxRetries: 1 }
+    : { action: 'inspect', tool: 'tsop_inspect', retry: true, retryWith: { dryRun: true }, maxRetries: 1 };
+  return { ...res, nextStep: h + ' After correcting the cause, retry once with dryRun:true.', fallbackAction };
 }
 
 

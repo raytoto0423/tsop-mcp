@@ -365,12 +365,35 @@ function buildCompilerOptionsFromDisk(absRoot, scanRoot, files, pkgJsonPaths) {
     try {
       const st = statSync(tsconfigPath);
       tsconfigSig = `${st.mtimeMs}:${st.size}`;
-      const cfg = ts.readConfigFile(tsconfigPath, (p) => readFileSync(p, 'utf8'));
-      if (!cfg.error && cfg.config?.compilerOptions) {
-        const parsed = ts.convertCompilerOptionsFromJson(cfg.config.compilerOptions, virtRoot);
-        if (parsed.options) {
-          compilerOptions = parsed.options;
+      // Full TS semantics: `extends` chains (relative + package), comments/trailing commas, ${configDir}, and
+      // option normalisation all come from the compiler itself. File discovery is skipped (we load files ourselves).
+      const host = {
+        useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+        readDirectory: () => [],
+        fileExists: (p) => ts.sys.fileExists(p),
+        readFile: (p) => ts.sys.readFile(p),
+      };
+      const srcFile = ts.readJsonConfigFile(tsconfigPath, (p) => readFileSync(p, 'utf8'));
+      {
+        const parsed = ts.parseJsonSourceFileConfigFileContent(srcFile, host, cfgDir, undefined, tsconfigPath);
+        for (const ext of srcFile.extendedSourceFiles || []) {
+          try { const es = statSync(ext); tsconfigSig += `|${ext}:${es.mtimeMs}:${es.size}`; } catch { /* missing */ }
         }
+        const realRoot = cfgDir.replace(/\\/g, '/').replace(/\/$/, '');
+        const remap = (v) => {
+          if (typeof v === 'string') {
+            const n = v.replace(/\\/g, '/');
+            return n === realRoot ? virtRoot : n.startsWith(realRoot + '/') ? virtRoot + n.slice(realRoot.length) : v;
+          }
+          return Array.isArray(v) ? v.map(remap) : v;
+        };
+        const opts = {};
+        for (const [k, v] of Object.entries(parsed.options)) {
+          if (k === 'configFilePath') continue;
+          if (k === 'paths') { opts[k] = v; continue; }
+          opts[k] = remap(v);
+        }
+        compilerOptions = opts;
       }
     } catch {
       // fallback to safe defaults
