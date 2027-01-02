@@ -1588,6 +1588,30 @@ function mayRunUserCode(n) {
   return true;
 }
 
+// Explain WHY a function target was not found so the caller fixes the op in one retry instead of guessing.
+function functionNotFoundError(sf, funcName, relFile) {
+  const parts = funcName.split('.');
+  const [top, member] = parts;
+  const base = `Function not found: ${funcName} in ${relFile}.`;
+  if (parts.length > 2) return new Error(`${base} Only "name" or "Class.method" are supported (no nested paths).`);
+  for (const st of sf.statements) {
+    if (ts.isClassDeclaration(st) && st.name?.text === top && member) {
+      const names = st.members.filter((m) => ts.isMethodDeclaration(m) && m.name).map((m) => getMemberNameText(m.name, sf)).filter(Boolean);
+      return new Error(`${base} Class ${top} has no method "${member}"${names.length ? ` (methods: ${[...new Set(names)].join(', ')})` : ''}. Properties holding arrow functions are not supported; use a method.`);
+    }
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || d.name.text !== top) continue;
+        if (member && d.initializer && ts.isObjectLiteralExpression(d.initializer)) return new Error(`${base} ${top} is an object literal; object-literal methods are not supported by compiler-backed signature ops. Convert it to a class or standalone function, or edit the method and its callers by hand.`);
+        if (!member) return new Error(`${base} ${top} is a variable whose value is not an arrow/function expression (e.g. a call result or wrapped function); edit it by hand.`);
+      }
+    }
+  }
+  const avail = sf.statements.filter((st) => ts.isFunctionDeclaration(st) && st.name).map((st) => st.name.text);
+  const hint = member && !sf.statements.some((st) => ts.isClassDeclaration(st) && st.name?.text === top) ? ` No class "${top}" in this file; check the file path (it may live in another file).` : avail.length ? ` Top-level functions here: ${avail.slice(0, 12).join(', ')}.` : ' Check the file path and exact name.';
+  return new Error(base + hint);
+}
+
 function findFunctionTargets(sf, funcName) {
   const [topName, memberName] = funcName.split('.');
   const decls = [];
@@ -1966,7 +1990,7 @@ export function opAddParam(filesMap, relFile, funcName, paramDecl, defaultCallAr
   const sf = program.getSourceFile(vp);
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
-  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  if (!decls.length || !nameNode) throw functionNotFoundError(sf, funcName, relFile);
   if (defaultCallArg && defaultCallArg !== '_') assertNoStructuralCallers(program, filesMap, decls, funcName, '@addparam');
 
   const editsByFile = new Map();
@@ -2258,7 +2282,7 @@ export function opDropParam(filesMap, relFile, funcName, paramName, extraOpts = 
   const sf = program.getSourceFile(vp);
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
-  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  if (!decls.length || !nameNode) throw functionNotFoundError(sf, funcName, relFile);
   assertNoStructuralCallers(program, filesMap, decls, funcName, '@dropparam');
 
   const impl = decls.find((d) => d.body) || decls[0];
@@ -2364,7 +2388,7 @@ export function opReorderParams(filesMap, relFile, funcName, newOrderList, extra
   const sf = program.getSourceFile(vp);
 
   const { decls, nameNode, isConstructor } = findFunctionTargets(sf, funcName);
-  if (!decls.length || !nameNode) throw new Error(`Function not found: ${funcName} in ${relFile}`);
+  if (!decls.length || !nameNode) throw functionNotFoundError(sf, funcName, relFile);
   assertNoStructuralCallers(program, filesMap, decls, funcName, '@reorderparam');
 
   const impl = decls.find((d) => d.body) || decls[0];

@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.30]
+
+### Changed
+- `@addparam` / `@reorderparam` / `@signature`: "Function not found" now says why (object-literal method unsupported, class has no such method and lists the real ones, non-function variable, missing class/file) so an AI caller fixes the op in one retry instead of several.
+
 ## [0.5.29]
 
 - Require locked installs and successful regression and MCP tests on Node 20, 22 and 24 before tag or manual publication.
