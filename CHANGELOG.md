@@ -2,6 +2,12 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.32]
+
+### Changed
+- tsconfig is now parsed by the TypeScript compiler (`parseJsonSourceFileConfigFileContent`): `extends` chains (relative and package), inherited `paths`/`baseUrl`, JSONC comments and trailing commas are honoured; edits to an extended config invalidate the cache.
+- Refused `tsop_rename` / `tsop_signature` / `tsop_move` / `tsop_apply` calls now return a machine-readable `fallbackAction` (`action`, `tool`, `retry`, `retryWith`, `maxRetries`) next to `nextStep`, so callers do not loop on the same refused call.
+
 ## [0.5.31]
 
 - MCP tool responses are now compact JSON (no indentation), reducing input tokens re-read on every follow-up turn. No behavior change.
