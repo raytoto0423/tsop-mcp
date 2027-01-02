@@ -91,9 +91,9 @@ Set `TSOP_EXPERIMENTAL_AIL=1` to expose 2 experimental line-edit tools (`tsop_ai
 | Scenario | Result | Notes |
 | :--- | :--- | :--- |
 | Multi-file structural refactors (rename / addparam / move) | Output tokens down **96–99.8%** vs. search-replace diffs | 108/108 regression tests pass |
-| Simple edits on 40 real public-repo tasks (opt-in AIL module) | 40/40 correct, total cost down **60–64%** vs. full-file rewrite | one model (Claude Sonnet 5.5) only |
-| Complex edits (signature + call sites, 2-file) | 40/40 correct, total cost down **44%** | lower confidence bound is below 40% |
-| Brand-new code generation | ~35% cheaper, 17/18 correct | weakest case |
+| 40 tasks from 4 public repos: 20 new functions + 20 edits (opt-in AIL module) | 40/40 correct. Total cost down **64%** overall (new 70%, edits 59%) vs. SEARCH/REPLACE diffs with the full file in context; down 39% vs. diffs with trimmed context (new 53%, edits 22%) | one model (Claude Sonnet 5.5), tasks partly seen during design |
+| Complex edits: 20 signature + call-site, 20 two-file (4 repos: hono, vue, date-fns, typeorm) | 40/40 correct. Total cost down **44%** (95% CI 38–49%) vs. SEARCH/REPLACE diffs with the full file in context; down **14%** vs. diffs with trimmed context | lower confidence bound is below 40%; vue/typeorm individually ~37%; one model |
+| New functions from 6 unseen Hono commits (earlier AIL version) | ~35% cheaper, 17/18 correct (same SEARCH/REPLACE baseline) | weakest case; different task set and version, not comparable to the 64% row |
 
 **Not measured yet:** other models (GPT, Gemini), prompt caching, comparison with existing libraries. **Not for:** single-function logic edits (`tsop_route` will tell the agent to edit directly).
 

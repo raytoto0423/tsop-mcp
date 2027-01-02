@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.35]
+
+### Fixed
+- README results table: the AIL baseline is SEARCH/REPLACE diffs with the full file as input (not full-file rewrites). Complex-edit row now lists 44% (95% CI 38-49%) vs. full-context diffs and 14% vs. trimmed-context diffs; the earlier-version Hono row is marked as not comparable. No code change.
+
 ## [0.5.34]
 
 ### Added
