@@ -1,0 +1,35 @@
+// v0.5.33: detail:"summary" (or env TSOP_RESPONSE=summary) shrinks successful edit responses; failures and dry-run diffs stay intact.
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+const here = import.meta.dirname;
+let fails = 0; const ok = (c, m) => { console.log((c ? 'ok: ' : 'FAIL: ') + m); if (!c) fails++; };
+const mk = () => { const d = mkdtempSync(join(tmpdir(), 'tsop-v533-')); mkdirSync(join(d, 'src'));
+  writeFileSync(join(d, 'tsconfig.json'), '{"compilerOptions":{"strict":true,"module":"ESNext","moduleResolution":"Bundler","target":"ES2022","noEmit":true,"types":[]},"include":["src"]}');
+  writeFileSync(join(d, 'src/p.ts'), 'export function calc(a: number): number { return a; }\n');
+  for (let i = 0; i < 4; i++) writeFileSync(join(d, `src/c${i}.ts`), `import { calc } from './p';\nexport const v${i} = calc(${i});\n`);
+  return d; };
+const call = (args, env = {}) => new Promise((res) => {
+  const s = spawn(process.execPath, [join(here, 'Gemini-tsop-mcp.mjs')], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, ...env } }); let b = '';
+  s.stdout.on('data', (c) => { b += c; let i; while ((i = b.indexOf('\n')) >= 0) { const m = JSON.parse(b.slice(0, i)); b = b.slice(i + 1); if (m.id === 2) { s.kill(); res(JSON.parse(m.result.content[0].text)); } } });
+  s.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } } }) + '\n');
+  s.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'tsop_apply', arguments: args } }) + '\n'); });
+let d = mk(); const op = '@rename src/p.ts calc -> total';
+let full = await call({ projectDir: d, ops: op, dryRun: true });
+ok(full.ok && full.dryRun && typeof full.diff === 'string' && full.diff.length > 50, 'default response keeps diff');
+let sumDry = await call({ projectDir: d, ops: op, dryRun: true, detail: 'summary' });
+ok(sumDry.dryRun && typeof sumDry.diff === 'string', 'summary keeps the diff on dryRun previews');
+let sum = await call({ projectDir: d, ops: op, detail: 'summary' });
+ok(sum.ok && sum.applied && sum.txId && sum.changedFiles.length === 5 && sum.linesAdded > 0, 'summary keeps ok/applied/txId/changedFiles/lines');
+ok(!('diff' in sum) && !('timings' in sum) && !('writtenFiles' in sum) && !('metrics' in sum) && !('executedOps' in sum), 'summary drops diff/timings/writtenFiles/metrics/executedOps');
+ok(readFileSync(join(d, 'src/c0.ts'), 'utf8').includes('total(0)'), 'summary mode still writes the edit');
+d = mk(); const envSum = await call({ projectDir: d, ops: op }, { TSOP_RESPONSE: 'summary' });
+ok(!('diff' in envSum), 'TSOP_RESPONSE=summary sets default');
+d = mk(); const envFull = await call({ projectDir: d, ops: op, detail: 'full' }, { TSOP_RESPONSE: 'summary' });
+ok(typeof envFull.diff === 'string', 'detail:"full" overrides env');
+d = mk(); const bad = await call({ projectDir: d, ops: '@rename src/p.ts nope -> x', detail: 'summary' });
+ok(bad.ok === false && bad.fallbackAction && bad.nextStep, 'failures keep nextStep and fallbackAction in summary mode');
+d = mk(); const badEnum = await call({ projectDir: d, ops: op, detail: 'tiny' });
+ok(badEnum.ok === false && /detail/.test(badEnum.error || ''), 'invalid detail value rejected');
+console.log(fails ? `${fails} FAILED` : 'all passed'); process.exit(fails ? 1 : 0);

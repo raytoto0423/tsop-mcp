@@ -62,6 +62,7 @@ const SERVER_INSTRUCTIONS_LITE = [
 // Token-lean tool definitions: every tools/list payload is re-sent each turn, so descriptions stay terse.
 const P = { projectDir: { type: 'string', description: 'Project root path.' }, subDir: { type: 'string', description: 'Optional subdirectory.' } };
 const DRY = { type: 'boolean', default: false, description: 'Preview only; no disk writes.' };
+const DETAIL = { type: 'string', enum: ['summary', 'full'], description: 'summary: omit diff/timings/echoes on success (default from env TSOP_RESPONSE). full: everything.' };
 const STRICT = { type: 'boolean', description: 'Roll back on any new tsc error. Omit to use the project .tsoprc.json policy (on by default).' };
 const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const RW = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -107,13 +108,13 @@ const TOOLS = [
       '@create NEWFILE.ts\\n<<<\\nTS_CODE\\n>>>\n' +
       '@addimport FILE import { x } from \'./mod\'',
     annotations: RW,
-    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, ops: { type: 'string', description: 'TS-Ops, one per line.' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'ops']),
+    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, ops: { type: 'string', description: 'TS-Ops, one per line.' }, dryRun: DRY, detail: DETAIL, strictCheck: STRICT }, ['projectDir', 'ops']),
   },
   {
     name: 'tsop_rename',
     description: 'USE THIS for any TS rename (no hand edits). All references updated, tsc-verified, auto-rollback.',
     annotations: RW,
-    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, file: { type: 'string', description: 'File declaring the symbol.' }, oldName: { type: 'string', description: 'Name or Parent.member.' }, newName: { type: 'string', description: 'New identifier.' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'file', 'oldName', 'newName']),
+    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, file: { type: 'string', description: 'File declaring the symbol.' }, oldName: { type: 'string', description: 'Name or Parent.member.' }, newName: { type: 'string', description: 'New identifier.' }, dryRun: DRY, detail: DETAIL, strictCheck: STRICT }, ['projectDir', 'file', 'oldName', 'newName']),
   },
   {
     name: 'tsop_signature',
@@ -128,14 +129,14 @@ const TOOLS = [
       callArg: { type: 'string', description: 'add: call-site argument ("_" omits).' },
       paramName: { type: 'string', description: 'drop: parameter to remove.' },
       paramOrder: { type: 'string', description: 'reorder: new order, e.g. "b, a".' },
-      dryRun: DRY, strictCheck: STRICT,
+      dryRun: DRY, detail: DETAIL, strictCheck: STRICT,
     }, ['projectDir', 'action', 'file', 'funcName']),
   },
   {
     name: 'tsop_move',
     description: 'Move one top-level TS symbol and update imports. dryRun previews only. If applied=true, do not repeat the move or manually rewrite updated imports. Check changedFiles and warnings.',
     annotations: RW,
-    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, fromFile: { type: 'string', description: 'Source file.' }, symbol: { type: 'string', description: 'Top-level symbol.' }, toFile: { type: 'string', description: 'Destination file (created if new).' }, dryRun: DRY, strictCheck: STRICT }, ['projectDir', 'fromFile', 'symbol', 'toFile']),
+    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, fromFile: { type: 'string', description: 'Source file.' }, symbol: { type: 'string', description: 'Top-level symbol.' }, toFile: { type: 'string', description: 'Destination file (created if new).' }, dryRun: DRY, detail: DETAIL, strictCheck: STRICT }, ['projectDir', 'fromFile', 'symbol', 'toFile']),
   },
   {
     name: 'tsop_undo',
@@ -174,7 +175,7 @@ const TOOLS = [
     name: 'tsop_py_apply',
     description: 'Python-only Py-Ops (@rename, @addparam, @move) with compile verification and auto-rollback. Rust/mixed/signing: tsop_poly_apply.',
     annotations: RW,
-    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, ops: { type: 'string', description: 'Py-Ops, one per line.' }, dryRun: DRY }, ['projectDir', 'ops']),
+    inputSchema: obj({ projectDir: P.projectDir, subDir: P.subDir, ops: { type: 'string', description: 'Py-Ops, one per line.' }, dryRun: DRY, detail: DETAIL }, ['projectDir', 'ops']),
   },
   {
     name: 'tsop_poly_map',
@@ -186,7 +187,7 @@ const TOOLS = [
     name: 'tsop_poly_apply',
     description: 'Op-Protocol ops (@rename, @addparam, @move) for Rust or mixed repos, or any refactor needing one-shot signed receipts; compiler-verified with rollback. Pure TS/Python: use their own tools.',
     annotations: RW,
-    inputSchema: obj({ projectDir: P.projectDir, language: LANG, subDir: P.subDir, ops: { type: 'string', description: 'Ops, one per line.' }, dryRun: DRY, sign: { type: 'boolean', default: false, description: 'Emit Ed25519-signed receipt.' }, writeReceipt: { type: 'boolean', default: false, description: 'Save receipt (implied by sign).' } }, ['projectDir', 'ops']),
+    inputSchema: obj({ projectDir: P.projectDir, language: LANG, subDir: P.subDir, ops: { type: 'string', description: 'Ops, one per line.' }, dryRun: DRY, detail: DETAIL, sign: { type: 'boolean', default: false, description: 'Emit Ed25519-signed receipt.' }, writeReceipt: { type: 'boolean', default: false, description: 'Save receipt (implied by sign).' } }, ['projectDir', 'ops']),
   },
   {
     name: 'tsop_audit',
@@ -302,8 +303,31 @@ function normalizeArgs(tool, raw) {
 }
 
 const HINT_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply']);
+// Summary responses: on a successful edit, drop fields the model does not need for its next step
+// (diff of an applied change, timings, duplicate file lists, echoed ops, baseline counters, empty arrays).
+// Failures, dry-runs' diffs and anything not listed stay untouched, so error recovery keeps full detail.
+const SUMMARY_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply', 'tsop_py_apply', 'tsop_poly_apply']);
+const SUMMARY_DROP = ['writtenFiles', 'timings', 'elapsedMs', 'cacheHit', 'executedOps', 'baselineErrors', 'baselineExternalNoise', 'metrics', 'createdFiles'];
+function summarize(r, name, rawArgs) {
+  if (!r || r.isError || !SUMMARY_TOOLS.has(name)) return r;
+  const want = rawArgs && typeof rawArgs === 'object' && typeof rawArgs.detail === 'string' ? rawArgs.detail : process.env.TSOP_RESPONSE;
+  if (want !== 'summary') return r;
+  try {
+    const res = JSON.parse(r.content[0].text);
+    if (!res || res.ok !== true) return r;
+    const out = {};
+    for (const [k, v] of Object.entries(res)) {
+      if (SUMMARY_DROP.includes(k) && !(k === 'createdFiles' && Array.isArray(v) && v.length)) continue;
+      if (k === 'diff' && !res.dryRun) continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+      out[k] = v;
+    }
+    if (res.diff && !res.dryRun) out.detail = 'summary (diff omitted; detail:"full" to include)';
+    return { ...r, content: [{ type: 'text', text: JSON.stringify(out) }] };
+  } catch { return r; }
+}
 function handleToolCall(name, rawArgs = {}) {
-  const r = handleToolCallInner(name, rawArgs);
+  const r = summarize(handleToolCallInner(name, rawArgs), name, rawArgs);
   if (!r || !r.isError || !HINT_TOOLS.has(name)) return r;
   try {
     const res = JSON.parse(r.content[0].text);

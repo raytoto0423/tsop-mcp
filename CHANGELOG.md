@@ -2,6 +2,11 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.33]
+
+### Added
+- `detail: "summary"` (per call) or env `TSOP_RESPONSE=summary` on `tsop_apply`, `tsop_rename`, `tsop_signature`, `tsop_move`, `tsop_py_apply`, `tsop_poly_apply`: successful edits omit the applied diff, timings, duplicate file lists, echoed ops and metrics. Measured on a 20-task free benchmark: response tokens -90% (modify) and -74% (new). Failures and dry-run diffs are unchanged; default stays `full`.
+
 ## [0.5.32]
 
 ### Changed
