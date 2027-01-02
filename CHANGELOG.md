@@ -2,6 +2,10 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.31]
+
+- MCP tool responses are now compact JSON (no indentation), reducing input tokens re-read on every follow-up turn. No behavior change.
+
 ## [0.5.30]
 
 ### Changed

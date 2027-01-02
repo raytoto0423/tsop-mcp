@@ -302,7 +302,7 @@ function handleToolCall(name, rawArgs = {}) {
   if (!r || !r.isError || !HINT_TOOLS.has(name)) return r;
   try {
     const res = JSON.parse(r.content[0].text);
-    return { ...r, content: [{ type: 'text', text: JSON.stringify(recoveryHint(res), null, 2) }] };
+    return { ...r, content: [{ type: 'text', text: JSON.stringify(recoveryHint(res)) }] };
   } catch { return r; }
 }
 function handleToolCallInner(name, rawArgs = {}) {
@@ -325,7 +325,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       const res = routeEditTask(args.task, stats);
       return {
         isError: false,
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, ...res }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, ...res }) }],
       };
     }
 
@@ -361,7 +361,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       const info = inspectSymbol(proj.files, args.file, args.symbol, proj.compilerOptions, session);
       return {
         isError: false,
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, cacheHit, ...info }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, cacheHit, ...info }) }],
       };
     }
 
@@ -375,7 +375,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -467,7 +467,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -495,7 +495,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -510,7 +510,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -521,7 +521,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -529,7 +529,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       const res = getTransactionHistory(args.projectDir, { limit: args.limit > 0 ? Math.floor(args.limit) : 20 });
       return {
         isError: false,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -540,7 +540,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -549,7 +549,7 @@ function handleToolCallInner(name, rawArgs = {}) {
         const res = generateSigningKeyPair(args.projectDir, { writeFiles: true });
         return {
           isError: !res.ok,
-          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(res) }],
         };
       }
       if (args.mode === 'generate') {
@@ -560,7 +560,7 @@ function handleToolCallInner(name, rawArgs = {}) {
         });
         return {
           isError: !res.ok,
-          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(res) }],
         };
       }
       if (args.mode === 'verify_all') {
@@ -570,7 +570,7 @@ function handleToolCallInner(name, rawArgs = {}) {
         });
         return {
           isError: !res.ok,
-          content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(res) }],
         };
       }
       const res = verifyReceipt(args.projectDir, {
@@ -581,7 +581,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -589,7 +589,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       const res = buildPythonSymbolMap(args.projectDir, { subDir: args.subDir });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -600,7 +600,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -611,7 +611,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -625,7 +625,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
@@ -639,7 +639,7 @@ function handleToolCallInner(name, rawArgs = {}) {
       });
       return {
         isError: !res.ok,
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(res) }],
       };
     }
 
