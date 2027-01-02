@@ -30,6 +30,10 @@ import {
   defaultRegistry,
   auditGitPr,
 } from './Gemini-op-protocol.mjs';
+import {
+  sliceOnDisk,
+  applyAilOnDisk,
+} from './Gemini-ail-module.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_VERSION = (() => {
@@ -217,7 +221,40 @@ const liteTool = (t) => {
   if (!o) return t;
   return { ...t, description: typeof o === 'function' ? o(t.description) : o };
 };
-const ACTIVE_TOOLS = IS_LITE ? TOOLS.filter(t => LITE_TOOLS.has(t.name)).map(liteTool) : TOOLS;
+const ACTIVE_BASE_TOOLS = IS_LITE ? TOOLS.filter(t => LITE_TOOLS.has(t.name)).map(liteTool) : TOOLS;
+const IS_AIL = /^(1|true|yes)$/i.test(process.env.TSOP_EXPERIMENTAL_AIL || '');
+const AIL_TOOLS = [
+  {
+    name: 'tsop_ail_slice',
+    description: '[Experimental AIL] Extract a line-numbered TS function slice with optional smart reference context (R1/R3/R4) and SHA-256 sourceHash for compact AIL edits.',
+    annotations: RO,
+    inputSchema: obj({
+      projectDir: P.projectDir,
+      file: { type: 'string', description: 'Relative TS/TSX file path inside projectDir.' },
+      targetFn: { type: 'string', description: 'Function, Class.method, outer>inner, or name:line.' },
+      refs: { type: 'string', enum: ['none', 'R1', 'R3', 'R4'], default: 'none', description: 'Reference context depth.' },
+      instr: { type: 'string', description: 'Optional edit instruction for reference filtering.' },
+      includeDoc: { type: 'boolean', default: false, description: 'Include leading JSDoc comments.' },
+      autoFull: { type: 'boolean', default: false, description: 'Fall back to full file if shorter than slice.' },
+    }, ['projectDir', 'file', 'targetFn']),
+  },
+  {
+    name: 'tsop_ail_apply',
+    description: '[Experimental AIL] Apply compact AIL edits (@N, @N-M, @N+, @+after/@+before <sym>, --- @<fn>) with syntax/semantic/stray checks, stale-source guard, and rollback.',
+    annotations: RW,
+    inputSchema: obj({
+      projectDir: P.projectDir,
+      file: { type: 'string', description: 'Relative TS/TSX file path inside projectDir.' },
+      patch: { type: 'string', description: 'AIL edit block(s) to apply.' },
+      targetFn: { type: 'string', description: 'Target function name for slice-relative @N edits (omit for top-level @+after/@+before or --- @fn blocks).' },
+      sourceHash: { type: 'string', description: 'Optional sourceHash from tsop_ail_slice to reject stale edits.' },
+      allowUnusedLocals: { type: 'boolean', default: false, description: 'Allow newly introduced unused local variables.' },
+      dryRun: DRY,
+      detail: DETAIL,
+    }, ['projectDir', 'file', 'patch']),
+  },
+];
+const ACTIVE_TOOLS = IS_AIL ? [...ACTIVE_BASE_TOOLS, ...AIL_TOOLS] : ACTIVE_BASE_TOOLS;
 const SERVER_INSTRUCTIONS = IS_LITE ? SERVER_INSTRUCTIONS_LITE : SERVER_INSTRUCTIONS_FULL;
 // Only advertised tools are callable: a tool hidden by TSOP_TOOLSET=lite is rejected like an unknown tool.
 const TOOL_BY_NAME = new Map(ACTIVE_TOOLS.map(t => [t.name, t]));
@@ -302,11 +339,11 @@ function normalizeArgs(tool, raw) {
   return out;
 }
 
-const HINT_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply']);
+const HINT_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply', 'tsop_ail_apply']);
 // Summary responses: on a successful edit, drop fields the model does not need for its next step
 // (diff of an applied change, timings, duplicate file lists, echoed ops, baseline counters, empty arrays).
 // Failures, dry-runs' diffs and anything not listed stay untouched, so error recovery keeps full detail.
-const SUMMARY_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply', 'tsop_py_apply', 'tsop_poly_apply']);
+const SUMMARY_TOOLS = new Set(['tsop_rename', 'tsop_signature', 'tsop_move', 'tsop_apply', 'tsop_py_apply', 'tsop_poly_apply', 'tsop_ail_apply']);
 const SUMMARY_DROP = ['writtenFiles', 'timings', 'elapsedMs', 'cacheHit', 'executedOps', 'baselineErrors', 'baselineExternalNoise', 'metrics', 'createdFiles'];
 function summarize(r, name, rawArgs) {
   if (!r || r.isError || !SUMMARY_TOOLS.has(name)) return r;
@@ -665,6 +702,33 @@ function handleToolCallInner(name, rawArgs = {}) {
         requireSignature: !!args.requireSignature,
         minCoverage: args.minCoverage ?? 0,
         typecheck: !!args.typecheck,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: 'text', text: JSON.stringify(res) }],
+      };
+    }
+
+    if (name === 'tsop_ail_slice') {
+      const refs = args.refs && args.refs !== 'none' ? args.refs : false;
+      const res = sliceOnDisk(args.projectDir, args.file, args.targetFn, {
+        refs,
+        instr: args.instr || '',
+        includeDoc: !!args.includeDoc,
+        autoFull: !!args.autoFull,
+      });
+      return {
+        isError: !res.ok,
+        content: [{ type: 'text', text: JSON.stringify(res) }],
+      };
+    }
+
+    if (name === 'tsop_ail_apply') {
+      const res = applyAilOnDisk(args.projectDir, args.file, args.patch, {
+        targetFn: args.targetFn || null,
+        sourceHash: args.sourceHash || null,
+        dryRun: !!args.dryRun,
+        allowUnusedLocals: !!args.allowUnusedLocals,
       });
       return {
         isError: !res.ok,

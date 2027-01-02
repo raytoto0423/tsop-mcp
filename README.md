@@ -81,6 +81,9 @@ claude mcp add tsop -- npx -y tsop-mcp mcp
 ### Provided MCP Tools (16)
 `tsop_route`, `tsop_map`, `tsop_inspect`, `tsop_plan`, `tsop_apply`, `tsop_rename`, `tsop_signature`, `tsop_move`, `tsop_verify`, `tsop_undo`, `tsop_history`, `tsop_py_map`, `tsop_py_apply`, `tsop_poly_map`, `tsop_poly_apply`, `tsop_audit`
 
+### Experimental Opt-In AIL Module (`v0.5.34+`)
+Set `TSOP_EXPERIMENTAL_AIL=1` to expose 2 experimental line-edit tools (`tsop_ail_slice`, `tsop_ail_apply`), or import `tsop-mcp/ail` directly in Node.js. Off by default to preserve the locked 16-tool baseline.
+
 ---
 
 ## Status & Scope (Public Beta)

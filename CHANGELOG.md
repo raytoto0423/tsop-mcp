@@ -2,6 +2,12 @@
 
 All notable changes to `tsop-mcp` are documented in this file.
 
+## [0.5.34]
+
+### Added
+- Experimental opt-in AIL (AI Line-Edit & Top-Level Insertion) module (`tsop-mcp/ail`, `Gemini-ail-module.mjs`): function slicer with smart reference context (`R1`/`R3`/`R4`), SHA-256 `sourceHash` stale-source guard, v10 repair layer + v104c output cleaner, `@+after`/`@+before` top-level declaration insertion, `--- @<fn>` multi-block edits, optional `allowUnusedLocals`, and syntax/semantic/stray verification with rollback.
+- Opt-in MCP tools `tsop_ail_slice` and `tsop_ail_apply` exposed only when `TSOP_EXPERIMENTAL_AIL=1`. Default 16-tool surface and `TSOP_TOOLSET=lite` (8-tool) baseline are unchanged.
+
 ## [0.5.33]
 
 ### Added
